@@ -19,6 +19,7 @@ end
 run_tests(;
     core = () -> begin
         _pin_enzyme_for_lts!()
+        VERSION < v"1.11" && @safetestset "Runner setup" include("runner_setup.jl")
         @safetestset "Developer Interface" include("developer_interface.jl")
         @safetestset "DiffCache Dispatch" include("core_dispatch.jl")
         @safetestset "DiffCache ODE tests" include("core_odes.jl")
