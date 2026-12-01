@@ -3,22 +3,7 @@ using PreallocationTools
 using ForwardDiff
 using Test
 
-const randmat = rand(5, 3)
-
-function claytonsample!(sto, τ, α; randmat = randmat)
-    sto = get_tmp(sto, τ)
-    sto .= randmat
-    τ == 0 && return sto
-
-    n = size(sto, 1)
-    for i in 1:n
-        v = sto[i, 2]
-        u = sto[i, 1]
-        sto[i, 1] = (1 - u^(-τ) + u^(-τ) * v^(-(τ / (1 + τ))))^(-1 / τ) * α
-        sto[i, 2] = (1 - u^(-τ) + u^(-τ) * v^(-(τ / (1 + τ))))^(-1 / τ)
-    end
-    return sto
-end
+include("claytonsample.jl")
 
 @testset "Forward mode, direct arguments" begin
     sto = similar(randmat)
@@ -127,6 +112,7 @@ end
     inner(τ) = sum(claytonsample!(stod, τ, 0.0))
     fdderiv(τ) = ForwardDiff.derivative(inner, τ)
 
+    d1 = fdderiv(0.3)
     d2_fd = ForwardDiff.derivative(fdderiv, 0.3)
     # `set_runtime_activity` is needed for `sto .= randmat` on the dual-valued
     # buffer view, an Enzyme static activity analysis limitation unrelated to
@@ -140,7 +126,7 @@ end
 
     # The first derivative computed inside the Enzyme pass must be untouched:
     # the Enzyme shadow must not alias the ForwardDiff dual buffer.
-    @test fdderiv(0.3) ≈ ForwardDiff.derivative(inner, 0.3)
+    @test fdderiv(0.3) ≈ d1
 end
 
 @testset "Second order: reverse-mode Enzyme over ForwardDiff" begin
@@ -152,49 +138,6 @@ end
         set_runtime_activity(Reverse), fdderiv, Active, Active(0.3), Const(stod)
     )[1][1]
     @test d2_enz ≈ d2_fd
-end
-
-# On Julia 1.12+ Enzyme cannot compile nested differentiation through these
-# custom rules: EnzymeAD/Enzyme.jl#3315 (AssertionError: roots_activep
-# (DFT_CONSTANT) != activep (DFT_DUP_ARG) in enzyme_custom_setup_args). Not a
-# silent-failure gate — the compilation itself errors; remove once fixed
-# upstream.
-VERSION < v"1.12" && @testset "Second order: Enzyme over Enzyme" begin
-    stod = DiffCache(similar(randmat))
-    loss(τ, cache) = sum(abs2, claytonsample!(cache, τ, 0.0))
-    d2_fd = ForwardDiff.derivative(
-        τ -> ForwardDiff.derivative(σ -> loss(σ, stod), τ), 0.3
-    )
-
-    dloss_f(τ, cache) = only(
-        Enzyme.autodiff(Forward, loss, Duplicated(τ, 1.0), Const(cache))
-    )
-    dloss_r(τ, cache) = Enzyme.autodiff(Reverse, loss, Active, Active(τ), Const(cache))[1][1]
-
-    # Forward over forward. Both nesting levels resolve a hidden shadow for
-    # the same cache; the tests below rely on the registry keeping the
-    # forward-rule and reverse-rule lanes disjoint so the levels never share
-    # a shadow buffer in mixed-mode nesting.
-    d2_ff = only(
-        Enzyme.autodiff(
-            set_runtime_activity(Forward), Const(dloss_f), Duplicated(0.3, 1.0), Const(stod)
-        )
-    )
-    @test d2_ff ≈ d2_fd
-
-    # Forward over reverse.
-    d2_fr = only(
-        Enzyme.autodiff(
-            set_runtime_activity(Forward), Const(dloss_r), Duplicated(0.3, 1.0), Const(stod)
-        )
-    )
-    @test d2_fr ≈ d2_fd
-
-    # Reverse over forward.
-    d2_rf = Enzyme.autodiff(
-        set_runtime_activity(Reverse), dloss_f, Active, Active(0.3), Const(stod)
-    )[1][1]
-    @test d2_rf ≈ d2_fd
 end
 
 function twofetch(τ, cache)

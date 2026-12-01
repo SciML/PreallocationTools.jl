@@ -1,11 +1,30 @@
-# Julia 1.10 needs this Enzyme release for the nested AD test.
-if VERSION < v"1.11"
-    Pkg = Base.require(Base.PkgId(Base.UUID("44cfe95a-1eb2-52ea-b672-e2afdf69b78f"), "Pkg"))
-    Pkg.pin(Pkg.PackageSpec(name = "Enzyme", version = v"0.13.218"))
-end
-
 using SafeTestsets
 using SciMLTesting
+
+groups = Dict{String, Any}(
+    # GPU is left out of `all_groups`, so "All" does not run it.
+    "GPU" => (;
+        env = joinpath(@__DIR__, "GPU"), body = () -> begin
+            @safetestset "GPU tests" include(joinpath("GPU", "gpu_all.jl"))
+        end
+    ),
+)
+all_groups = ["Core"]
+
+# Enzyme cannot compile nested differentiation through the custom rules on Julia
+# 1.12+: EnzymeAD/Enzyme.jl#3315.
+if VERSION < v"1.12"
+    nested_env = joinpath(@__DIR__, "enzyme_nested")
+    nested_file = joinpath(nested_env, "enzyme_nested.jl")
+    # A new process loads the sub-env's Enzyme even if Core already loaded another one.
+    groups["EnzymeNested"] = (;
+        env = nested_env,
+        body = () -> run(
+            `$(Base.julia_cmd()) --startup-file=no --project=$(Base.active_project()) $nested_file`
+        ),
+    )
+    push!(all_groups, "EnzymeNested")
+end
 
 run_tests(;
     core = () -> begin
@@ -26,13 +45,6 @@ run_tests(;
         env = joinpath(@__DIR__, "qa"),
         body = joinpath(@__DIR__, "qa", "qa.jl")
     ),
-    groups = Dict(
-        # GPU declares its own sub-env, so it runs ONLY for GROUP="GPU" and is
-        # excluded from "All" (matches the original `if GROUP == "GPU"` dispatch).
-        "GPU" => (;
-            env = joinpath(@__DIR__, "GPU"), body = () -> begin
-                @safetestset "GPU tests" include(joinpath("GPU", "gpu_all.jl"))
-            end
-        ),
-    ),
+    groups,
+    all = all_groups,
 )
