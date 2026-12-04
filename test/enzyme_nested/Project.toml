@@ -1,6 +1,7 @@
 [deps]
 Enzyme = "7da242da-08ed-463a-9acd-ee780be4f1d9"
 ForwardDiff = "f6369f11-7733-5829-9624-2563aa707210"
+GPUCompiler = "61eb1bfa-7361-4325-ad38-22787b887f55"
 PreallocationTools = "d236fae5-4411-538c-8e31-a6e3d9e00b46"
 Test = "8dfed614-e22c-5e08-85e1-65c5234f0b40"
 
@@ -8,6 +9,8 @@ Test = "8dfed614-e22c-5e08-85e1-65c5234f0b40"
 # Later releases fail to compile this nesting on Julia 1.10: EnzymeAD/Enzyme.jl#4005
 Enzyme = "=0.13.218"
 ForwardDiff = "1.0.1"
+# GPUCompiler 2.10 cannot precompile this Enzyme release on Julia 1.10.10
+GPUCompiler = "=1.8.1"
 PreallocationTools = "1"
 Test = "1.10"
 julia = "1.10"

@@ -14,3 +14,7 @@ versions = ["lts", "1"]
 [EnzymeNested]
 versions = ["lts"]
 os = ["ubuntu-latest", "macos-latest", "windows-latest"]
+
+["EnzymeNested 1.10.10"]
+group = "EnzymeNested"
+versions = ["1.10.10"]
