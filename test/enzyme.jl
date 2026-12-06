@@ -353,7 +353,7 @@ end
     # with positions computed from the primal's pattern, so the shadow must have
     # the same stored pattern.
     ext = Base.get_extension(PreallocationTools, :PreallocationToolsEnzymeCoreExt)
-    @test findnz(ext.makeshadow(cache).du)[1:2] == findnz(proto)[1:2]
+    @test findnz(ext.constshadow(cache, 1, false).du)[1:2] == findnz(proto)[1:2]
 end
 
 # Writes every stored value of the workspace, whatever its stored pattern.
@@ -614,5 +614,45 @@ end
         bx = [0.0]
         Enzyme.autodiff(Reverse, gcfun, Active, Duplicated([3.0], bx), Const(cache))
         @test bx ≈ [6]
+    end
+end
+
+@testset "Const caches wrapping the same $name share primal shadows" for (name, proto) in (
+        ("sparse matrix", spdiagm(-1 => ones(1), 0 => zeros(2))),
+        ("dense matrix", zeros(2, 2)), ("dense vector", zeros(4)),
+    )
+    for reversed in (false, true), dims in ((4,), (2, 2), (1, 4))
+        u = copy(proto)
+        c1, c2 = DiffCache(u), DiffCache(u)
+        for pair in ((c1, c2), (reshape(c1, dims), c2), (reshape(c1, dims), reshape(c2, dims)))
+            args = (Const.(pair)..., Const(Val(reversed)))
+            d = only(Enzyme.autodiff(Forward, aliasfun, Duplicated([3.0], [1.0]), args...))
+            @test d ≈ 6
+            bx = [0.0]
+            Enzyme.autodiff(Reverse, aliasfun, Active, Duplicated([3.0], bx), args...)
+            @test bx ≈ [6]
+        end
+    end
+end
+
+@testset "Const caches wrapping the same array keep separate dual shadows" begin
+    ext = Base.get_extension(PreallocationTools, :PreallocationToolsEnzymeCoreExt)
+    u = zeros(4)
+    c1, c2 = DiffCache(u, 2), DiffCache(u, 2)
+    for rev in (false, true)
+        s1, s2 = ext.constshadow(c1, 1, rev), ext.constshadow(c2, 1, rev)
+        @test s1.du === s2.du
+        @test s1.du !== u
+        @test s1.dual_du !== s2.dual_du
+        @test s1.typed_du !== s2.typed_du
+    end
+end
+
+@testset "Repeated lookups of an unreshaped Const cache reuse its shadow" begin
+    ext = Base.get_extension(PreallocationTools, :PreallocationToolsEnzymeCoreExt)
+    for cache in (DiffCache(zeros(4)), DiffCache(zeros(2, 2)), FixedSizeDiffCache(zeros(4)))
+        for rev in (false, true)
+            @test ext.constshadow(cache, 1, rev) === ext.constshadow(cache, 1, rev)
+        end
     end
 end

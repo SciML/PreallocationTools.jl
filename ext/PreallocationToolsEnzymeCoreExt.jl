@@ -19,21 +19,41 @@ using EnzymeCore: EnzymeRules, Annotation, Const, Duplicated, BatchDuplicated,
 #     `Const` closure), a shadow buffer still has to come from somewhere. It
 #     must NOT alias any memory the primal uses: in particular reusing
 #     `dc.dual_du` would collide with ForwardDiff's dual buffer when Enzyme is
-#     differentiating over ForwardDiff code. Instead, a persistent shadow cache
-#     is kept per family of aliasing primal caches (weakly keyed so it is freed
-#     with them). Persistence matters: two `get_tmp` calls on the same cache, or
-#     on a cache and its `reshape`, alias the same primal buffer, so their
-#     shadows must alias each other as well.
+#     differentiating over ForwardDiff code. Instead, persistent shadows are
+#     kept in a registry (weakly keyed so they are freed with the caches).
+#     Persistence matters: two `get_tmp` calls on the same cache, on a cache
+#     and its `reshape`, or on two caches wrapping the same array alias the
+#     same primal buffer, so their shadows must alias each other as well.
+#     Conversely, caches with separately allocated dual or typed workspaces
+#     must not share the shadows of those workspaces.
 
 const SupportedCache = Union{DiffCache, FixedSizeDiffCache, LazyBufferCache}
 
-# Maps objectid(shadowkey(cache)) => (WeakRef(shadowkey(cache)), shadow lanes
-# for forward mode, shadow lanes for reverse mode), one lane per batch index.
-# Keying must be by identity — the key object is mutated between lookups, so
-# anything hash/isequal based (e.g. WeakKeyDict) would miss — and the key must
-# be mutable, or the WeakRef to it can be cleared while the cache is alive. The
-# WeakRef guards against objectid reuse after the key is garbage collected;
-# dead entries are purged whenever a new cache is registered.
+# Shadow roots of `root`, one per batch lane, shared by all caches whose `du`
+# wraps an array sharing the storage of `root` (see `familyroot` and
+# `sharesstorage`).
+mutable struct PrimalShadows
+    const root::Any
+    const fwd::Vector{Any}
+    const rev::Vector{Any}
+end
+
+# Shadow caches of a family of caches sharing their dual and typed workspaces
+# (a cache and its reshapes), one per batch lane. The `du` of a shadow cache
+# is the shadow of `primal.root` in the same lane.
+mutable struct FamilyShadows
+    const key::WeakRef
+    const fwd::Vector{Any}
+    const rev::Vector{Any}
+    primal::Union{Nothing, PrimalShadows}
+end
+
+# Maps objectid(shadowkey(cache)) => FamilyShadows. Keying must be by identity
+# — the key object is mutated between lookups, so anything hash/isequal based
+# (e.g. WeakKeyDict) would miss — and the key must be mutable, or the WeakRef
+# to it can be cleared while the cache is alive. The WeakRef guards against
+# objectid reuse after the key is garbage collected; dead entries are purged
+# whenever a new family is registered.
 # Forward-mode and reverse-mode rule applications use disjoint lane vectors.
 # Under nested differentiation, an outer pass applies these rules to the
 # `get_tmp` calls inside the (already-transformed) inner rule bodies, so the
@@ -43,11 +63,18 @@ const SupportedCache = Union{DiffCache, FixedSizeDiffCache, LazyBufferCache}
 # of the primal buffer from aliasing the inner level's shadow. Reverse-mode
 # shadows must persist across the augmented/reverse sweep boundary, so that
 # aliasing would corrupt derivatives.
-const CONST_CACHE_SHADOWS = Dict{UInt, Tuple{WeakRef, Vector{Any}, Vector{Any}}}()
+const CONST_CACHE_SHADOWS = Dict{UInt, FamilyShadows}()
+# Maps the `storagekeys` of a root => WeakRefs to the PrimalShadows of roots
+# with these keys. A PrimalShadows stays alive while a registered family refers
+# to it, and it holds its root, so neither the objectid nor the data pointer of
+# a live root is reused. Lookups check `sharesstorage`, so colliding keys (e.g.
+# hash collisions of immutable roots) only add entries to the list.
+const PRIMAL_SHADOWS = Dict{UInt, Vector{WeakRef}}()
 const CONST_CACHE_SHADOWS_LOCK = ReentrantLock()
 
 # `reshape(dc, dims)` shares `typed_du` (and `dual_du` and the storage of `du`)
-# with `dc`, so `typed_du` identifies a family of caches whose buffers alias.
+# with `dc`, so `typed_du` identifies a family of caches whose dual and typed
+# workspaces alias.
 shadowkey(dc::Union{DiffCache, FixedSizeDiffCache}) = dc.typed_du
 shadowkey(b::LazyBufferCache) = b.bufs
 
@@ -70,14 +97,13 @@ rewrap(du::SubArray{<:Any, 1, <:AbstractVector, <:Tuple{Base.Slice}}, root) = vi
 # functions returning immutable structs with mixed pointer/isbits fields on
 # Julia <= 1.11 (sret+returnroots CallingConventionMismatchError); inlined
 # into `constshadow` no such function exists in the module.
-@inline makeshadow(dc::DiffCache, root = dc.du) = DiffCache(
-    PreallocationTools._zero_primal(root), zero(dc.dual_du), Dict{DataType, Any}(), false
+@inline makeshadow(dc::DiffCache, sroot) = DiffCache(
+    sroot, zero(dc.dual_du), Dict{DataType, Any}(), false
 )
-@inline makeshadow(dc::FixedSizeDiffCache, root = dc.du) = FixedSizeDiffCache(
-    PreallocationTools._zero_primal(root), zero(dc.dual_du), Dict{DataType, Any}()
+@inline makeshadow(dc::FixedSizeDiffCache, sroot) = FixedSizeDiffCache(
+    sroot, zero(dc.dual_du), Dict{DataType, Any}()
 )
-# The shadow of a cache whose family has the shadow `s` (built by `makeshadow`
-# from the family root).
+# The shadow of a cache whose family has the shadow `s` (built by `makeshadow`).
 @inline withdu(s::DiffCache, du) = DiffCache(du, s.dual_du, s.typed_du, false)
 @inline withdu(s::FixedSizeDiffCache, du) = FixedSizeDiffCache(du, s.dual_du, s.typed_du)
 # Called only on shadow buffers that own their storage: registry-owned shadows,
@@ -96,9 +122,25 @@ end
 )
 
 function purgedeadshadows!()
-    return filter!(CONST_CACHE_SHADOWS) do (_, entry)
-        entry[1].value !== nothing
+    return filter!(CONST_CACHE_SHADOWS) do (_, family)
+        family.key.value !== nothing
     end
+end
+
+function purgedeadprimals!()
+    for refs in values(PRIMAL_SHADOWS)
+        filter!(ref -> ref.value !== nothing, refs)
+    end
+    return filter!(PRIMAL_SHADOWS) do (_, refs)
+        !isempty(refs)
+    end
+end
+
+function lane!(lanes::Vector{Any}, i::Int)
+    while length(lanes) < i
+        push!(lanes, nothing)
+    end
+    return lanes[i]
 end
 
 # Rule bodies are compiled by Enzyme's pipeline; mutation of this global Dict
@@ -108,22 +150,19 @@ function constshadow(cache::SupportedCache, i::Int, rev::Bool)
     key = shadowkey(cache)
     id = objectid(key)
     return lock(CONST_CACHE_SHADOWS_LOCK) do
-        entry = get(CONST_CACHE_SHADOWS, id, nothing)
-        if entry === nothing || entry[1].value !== key
+        family = get(CONST_CACHE_SHADOWS, id, nothing)
+        if family === nothing || family.key.value !== key
             purgedeadshadows!()
-            entry = (WeakRef(key), Any[], Any[])
-            CONST_CACHE_SHADOWS[id] = entry
+            family = FamilyShadows(WeakRef(key), Any[], Any[], nothing)
+            CONST_CACHE_SHADOWS[id] = family
         end
-        lanes = rev ? entry[3] : entry[2]
-        while length(lanes) < i
-            push!(lanes, nothing)
-        end
-        return laneshadow!(lanes, i, cache)
+        return laneshadow!(family, i, rev, cache)
     end
 end
 
-function laneshadow!(lanes, i, b::LazyBufferCache)
-    s = lanes[i]
+function laneshadow!(family::FamilyShadows, i, rev, b::LazyBufferCache)
+    lanes = rev ? family.rev : family.fwd
+    s = lane!(lanes, i)
     if s === nothing
         s = makeshadow(b)
         lanes[i] = s
@@ -131,31 +170,96 @@ function laneshadow!(lanes, i, b::LazyBufferCache)
     return s
 end
 
-# Each lane holds the family root it was built for and the shadow of a cache
-# whose `du` is that root. A root of a different size is the same vector
-# after `resize!`, which leaves the existing shadows of the family stale, so the
-# shadow is rebuilt. A different root of the same length is a reshape of a dense
-# `Array` (which `Base.reshape` returns unwrapped) and is derived from the
-# stored shadow, which it then aliases.
-function laneshadow!(lanes, i, dc::Union{DiffCache, FixedSizeDiffCache})
+# A cache whose `du` is `primal.root` itself gets the stored shadow cache;
+# other caches get a shadow cache sharing its dual and typed workspaces.
+function laneshadow!(family::FamilyShadows, i, rev, dc::Union{DiffCache, FixedSizeDiffCache})
     root = familyroot(dc.du)
-    lane = lanes[i]
-    if lane === nothing || (lane[1] === root && size(lane[2].du) != size(root))
-        lane = (root, makeshadow(dc, root))
-        lanes[i] = lane
+    primal = familyprimal!(family, root)
+    sroot = primalshadow!(primal, i, rev)
+    lanes = rev ? family.rev : family.fwd
+    s = lane!(lanes, i)
+    if s === nothing || !hasdu(s, sroot)
+        s = makeshadow(dc, sroot)
+        lanes[i] = s
     end
-    sroot = lane[1] === root ? lane[2].du : derivedroot(lane[2].du, root)
-    return withdu(lane[2], rewrap(dc.du, sroot))
+    primary = primal.root
+    dc.du === primary && return s
+    sfamilyroot = root === primary ? sroot : reshape(sroot, size(root))
+    return withdu(s, rewrap(dc.du, sfamilyroot))
 end
 
-function derivedroot(sroot, root)
-    length(sroot) == length(root) || throw(
-        ArgumentError(
-            "cannot derive an Enzyme shadow for a workspace of size $(size(root)) \
-            from one of size $(size(sroot)) that shares its cache storage"
+# The shadow root of `primal.root` in a lane. A root whose size differs from
+# its shadow is the same vector after `resize!`, which leaves the existing
+# shadows stale, so the shadow is rebuilt.
+function primalshadow!(primal::PrimalShadows, i, rev)
+    lanes = rev ? primal.rev : primal.fwd
+    root = primal.root
+    sroot = lane!(lanes, i)
+    if sroot === nothing || !samesize(sroot, root)
+        sroot = PreallocationTools._zero_primal(root)
+        lanes[i] = sroot
+    end
+    return sroot
+end
+
+# Function barriers for untyped lane entries: dynamic dispatch returning a
+# `Bool` does not allocate, whereas operating on untyped values inline can box.
+samesize(a, b) = size(a) == size(b)
+hasdu(s, du) = s.du === du
+
+# Whether the family roots `a` and `b` have the same elements in the same
+# storage. Nonempty dense `Array`s with the same element type, length and data
+# pointer are reshapes of each other, which `Base.reshape` returns unwrapped.
+sharesstorage(a, b) = a === b
+function sharesstorage(a::Array{T}, b::Array{T}) where {T}
+    return a === b ||
+        (!isempty(a) && length(a) == length(b) && pointer(a) == pointer(b))
+end
+
+storagekeys(root) = (objectid(root),)
+storagekeys(root::Array) = isempty(root) ? (objectid(root),) : (objectid(root), UInt(pointer(root)))
+
+function findprimal(root)
+    for key in storagekeys(root)
+        refs = get(PRIMAL_SHADOWS, key, nothing)
+        refs === nothing && continue
+        for ref in refs
+            primal = ref.value
+            primal isa PrimalShadows && sharesstorage(primal.root, root) && return primal
+        end
+    end
+    return nothing
+end
+
+function registerprimal!(primal::PrimalShadows)
+    purgedeadprimals!()
+    for key in storagekeys(primal.root)
+        push!(get!(Vector{WeakRef}, PRIMAL_SHADOWS, key), WeakRef(primal))
+    end
+    return primal
+end
+
+# The primal shadows of the family root `root` of a member of `family`. The
+# family roots of a cache and its reshapes differ only for reshapes of a dense
+# `Array`, which share its storage (or are empty) and get a reshape of the
+# shadow of the root the family's primal shadows are built for.
+function familyprimal!(family::FamilyShadows, root)
+    primal = family.primal
+    if primal === nothing
+        primal = findprimal(root)
+        if primal === nothing
+            primal = registerprimal!(PrimalShadows(root, Any[], Any[]))
+        end
+        family.primal = primal
+    elseif !(sharesstorage(primal.root, root) || isempty(primal.root) && isempty(root))
+        throw(
+            ArgumentError(
+                "cannot derive an Enzyme shadow for a workspace of size $(size(root)) \
+                from one of size $(size(primal.root)) that shares its cache storage"
+            )
         )
-    )
-    return reshape(sroot, size(root))
+    end
+    return primal
 end
 
 shadowcache(dc::Const, i::Int, rev::Bool) = constshadow(dc.val, i, rev)
