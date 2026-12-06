@@ -1,6 +1,7 @@
 module PreallocationToolsEnzymeCoreExt
 
 using PreallocationTools: PreallocationTools, DiffCache, FixedSizeDiffCache, LazyBufferCache, get_tmp
+using PreallocationTools: Adapt
 using EnzymeCore: EnzymeRules, Annotation, Const, Duplicated, BatchDuplicated,
     MixedDuplicated, BatchMixedDuplicated, Active
 
@@ -22,16 +23,19 @@ using EnzymeCore: EnzymeRules, Annotation, Const, Duplicated, BatchDuplicated,
 #     differentiating over ForwardDiff code. Instead, persistent shadows are
 #     kept in a registry (weakly keyed so they are freed with the caches).
 #     Persistence matters: two `get_tmp` calls on the same cache, on a cache
-#     and its `reshape`, or on two caches wrapping the same array alias the
-#     same primal buffer, so their shadows must alias each other as well.
-#     Conversely, caches with separately allocated dual or typed workspaces
-#     must not share the shadows of those workspaces.
+#     and its `reshape`, or on two caches wrapping the same array or views,
+#     transposes or reshapes of it alias the same primal buffer, so their
+#     shadows must alias each other as well. Conversely, caches with
+#     separately allocated dual or typed workspaces must not share the shadows
+#     of those workspaces.
 
 const SupportedCache = Union{DiffCache, FixedSizeDiffCache, LazyBufferCache}
 
 # Shadow roots of `root`, one per batch lane, shared by all caches whose `du`
 # wraps an array sharing the storage of `root` (see `familyroot` and
-# `sharesstorage`).
+# `sharesstorage`). Only families of caches refer to a `PrimalShadows`, and the
+# finalizer of a family's key releases its reference, so `root` is not kept
+# alive by the registry once no cache wraps it.
 mutable struct PrimalShadows
     const root::Any
     const fwd::Vector{Any}
@@ -48,12 +52,23 @@ mutable struct FamilyShadows
     primal::Union{Nothing, PrimalShadows}
 end
 
+# Finalizer of the key of `family`: no cache of the family is reachable, so its
+# shadows and its reference to the primal shadows (and thus to a primal root)
+# are released. Nothing else accesses a family whose key is unreachable.
+function releasefamily!(family::FamilyShadows)
+    family.primal = nothing
+    empty!(family.fwd)
+    empty!(family.rev)
+    return nothing
+end
+
 # Maps objectid(shadowkey(cache)) => FamilyShadows. Keying must be by identity
 # — the key object is mutated between lookups, so anything hash/isequal based
 # (e.g. WeakKeyDict) would miss — and the key must be mutable, or the WeakRef
 # to it can be cleared while the cache is alive. The WeakRef guards against
 # objectid reuse after the key is garbage collected; dead entries are purged
-# whenever a new family is registered.
+# whenever a new family is registered, and their shadows are released when
+# their key is finalized.
 # Forward-mode and reverse-mode rule applications use disjoint lane vectors.
 # Under nested differentiation, an outer pass applies these rules to the
 # `get_tmp` calls inside the (already-transformed) inner rule bodies, so the
@@ -65,10 +80,11 @@ end
 # aliasing would corrupt derivatives.
 const CONST_CACHE_SHADOWS = Dict{UInt, FamilyShadows}()
 # Maps the `storagekeys` of a root => WeakRefs to the PrimalShadows of roots
-# with these keys. A PrimalShadows stays alive while a registered family refers
-# to it, and it holds its root, so neither the objectid nor the data pointer of
-# a live root is reused. Lookups check `sharesstorage`, so colliding keys (e.g.
-# hash collisions of immutable roots) only add entries to the list.
+# with these keys. A PrimalShadows stays alive while a family with a live key
+# refers to it, and it holds its root, so neither the objectid nor the data
+# pointer of a live root is reused. Lookups check `sharesstorage`, so colliding
+# keys (e.g. hash collisions of immutable roots, or data pointers recorded
+# before a `resize!`) only add entries to the list.
 const PRIMAL_SHADOWS = Dict{UInt, Vector{WeakRef}}()
 const CONST_CACHE_SHADOWS_LOCK = ReentrantLock()
 
@@ -78,17 +94,37 @@ const CONST_CACHE_SHADOWS_LOCK = ReentrantLock()
 shadowkey(dc::Union{DiffCache, FixedSizeDiffCache}) = dc.typed_du
 shadowkey(b::LazyBufferCache) = b.bufs
 
-# The primal workspace that the `du` of every reshape of a cache wraps:
-# `reshape(dc, dims)` wraps `dc.du` in `Base.reshape`, which reshapes the parent
-# of a `ReshapedArray`, and dense vectors additionally in `view(du, :)`.
-# `rewrap(du, root)` applies the wrappers of `du` to `root` instead, so that a
-# shadow `rewrap(du, sroot)` of `du` aliases `sroot` as `du` aliases its root.
-familyroot(du) = du
-familyroot(du::Base.ReshapedArray) = familyroot(parent(du))
-familyroot(du::SubArray{<:Any, 1, <:AbstractVector, <:Tuple{Base.Slice}}) = familyroot(parent(du))
-rewrap(du, root) = root
-rewrap(du::Base.ReshapedArray, root) = reshape(rewrap(parent(du), root), size(du))
-rewrap(du::SubArray{<:Any, 1, <:AbstractVector, <:Tuple{Base.Slice}}, root) = view(rewrap(parent(du), root), :)
+# The array whose storage `du` wraps, found by following `parent` through
+# views, reshapes, transposes and other wrappers. Caches whose workspaces
+# overlap have family roots sharing their storage, and the reshapes of a cache
+# have family roots sharing the storage of its family root.
+function familyroot(du)
+    p = parent(du)
+    return p === du ? du : familyroot(p)
+end
+
+# `rewrap(du, root, sroot)` applies the wrappers between `du` and its family
+# root `root` to `sroot` instead, so that the shadow it returns aliases `sroot`
+# as `du` aliases `root`. Wrappers are rebuilt with `Adapt.adapt`, which
+# packages extend for their own wrapper types.
+struct ReplaceRoot{R, S}
+    root::R
+    sroot::S
+end
+Adapt.adapt(to::ReplaceRoot, x) = x === to.root ? to.sroot : Adapt.adapt_structure(to, x)
+
+function rewrap(du, root, sroot)
+    du === root && return sroot
+    sdu = Adapt.adapt(ReplaceRoot(root, sroot), du)
+    sdu isa typeof(du) && familyroot(sdu) === sroot && return sdu
+    throw(
+        ArgumentError(
+            "cannot construct an Enzyme shadow of a workspace of type $(typeof(du)): \
+            `Adapt.adapt` does not rebuild it around another $(typeof(root)) with its \
+            type unchanged. Define `Adapt.adapt_structure` for its wrapper types."
+        )
+    )
+end
 
 # `warn_on_resize = false`: the primal cache already warns if it is enlarged;
 # a second warning from the hidden shadow cache would be confusing.
@@ -154,6 +190,7 @@ function constshadow(cache::SupportedCache, i::Int, rev::Bool)
         if family === nothing || family.key.value !== key
             purgedeadshadows!()
             family = FamilyShadows(WeakRef(key), Any[], Any[], nothing)
+            finalizer(_ -> releasefamily!(family), key)
             CONST_CACHE_SHADOWS[id] = family
         end
         return laneshadow!(family, i, rev, cache)
@@ -185,7 +222,7 @@ function laneshadow!(family::FamilyShadows, i, rev, dc::Union{DiffCache, FixedSi
     primary = primal.root
     dc.du === primary && return s
     sfamilyroot = root === primary ? sroot : reshape(sroot, size(root))
-    return withdu(s, rewrap(dc.du, sfamilyroot))
+    return withdu(s, rewrap(dc.du, root, sfamilyroot))
 end
 
 # The shadow root of `primal.root` in a lane. A root whose size differs from
@@ -242,22 +279,18 @@ end
 # The primal shadows of the family root `root` of a member of `family`. The
 # family roots of a cache and its reshapes differ only for reshapes of a dense
 # `Array`, which share its storage (or are empty) and get a reshape of the
-# shadow of the root the family's primal shadows are built for.
+# shadow of the root the family's primal shadows are built for. A root that no
+# longer shares the storage of the family's primal root (e.g. after `resize!`
+# reallocated one of them) is resolved again.
 function familyprimal!(family::FamilyShadows, root)
     primal = family.primal
-    if primal === nothing
+    if primal === nothing ||
+            !(sharesstorage(primal.root, root) || isempty(primal.root) && isempty(root))
         primal = findprimal(root)
         if primal === nothing
             primal = registerprimal!(PrimalShadows(root, Any[], Any[]))
         end
         family.primal = primal
-    elseif !(sharesstorage(primal.root, root) || isempty(primal.root) && isempty(root))
-        throw(
-            ArgumentError(
-                "cannot derive an Enzyme shadow for a workspace of size $(size(root)) \
-                from one of size $(size(primal.root)) that shares its cache storage"
-            )
-        )
     end
     return primal
 end

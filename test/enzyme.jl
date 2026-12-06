@@ -1,6 +1,7 @@
 using Enzyme
 using PreallocationTools
 using ForwardDiff
+using OffsetArrays: OffsetArray
 using SparseArrays
 using Test
 
@@ -655,4 +656,66 @@ end
             @test ext.constshadow(cache, 1, rev) === ext.constshadow(cache, 1, rev)
         end
     end
+end
+
+# Writes x^2 through `c1` at index `i1` and reads it through `c2` at index `i2`.
+function overlapfun(x, c1, c2, i1, i2)
+    P, Q = get_tmp(c1, x), get_tmp(c2, x)
+    P[i1...] = x[1]^2
+    return Q[i2...]
+end
+
+function overlapderivs(c1, c2, i1, i2)
+    args = (Const(c1), Const(c2), Const(i1), Const(i2))
+    d = only(Enzyme.autodiff(Forward, overlapfun, Duplicated([3.0], [1.0]), args...))
+    bx = [0.0]
+    Enzyme.autodiff(Reverse, overlapfun, Active, Duplicated([3.0], bx), args...)
+    return d, only(bx)
+end
+
+@testset "Const caches wrapping overlapping views of a $name share primal shadows" for (name, S) in (
+        ("sparse matrix", spdiagm(-1 => ones(1), 0 => zeros(2))), ("dense matrix", zeros(2, 2)),
+    )
+    # Entry (2, 1) of `S` in each wrapper.
+    for (w, i2) in ((view(S, :, 1), (2,)), (transpose(S), (1, 2)), (view(S, 2:2, 1:2), (1, 1)))
+        @test all(overlapderivs(DiffCache(S), DiffCache(w), (2, 1), i2) .≈ 6)
+        @test all(overlapderivs(DiffCache(w), DiffCache(S), i2, (2, 1)) .≈ 6)
+    end
+end
+
+@testset "Reshapes of a Const cache with an offset workspace" begin
+    cache = DiffCache(OffsetArray(zeros(2, 2), -1, -1))
+    r = reshape(cache, 4)
+    # Separate calls: the cache gets a shadow first, then its reshape alone.
+    @test all(overlapderivs(cache, cache, (0, 1), (0, 1)) .≈ 6)
+    @test all(overlapderivs(r, r, (3,), (3,)) .≈ 6)
+    @test all(overlapderivs(cache, r, (0, 1), (3,)) .≈ 6)
+end
+
+# `resize!` of a vector sharing its data with a matrix is supported (and
+# reallocates the vector) only on newer Julia versions.
+VERSION >= v"1.12" && @testset "Const caches whose workspaces stop sharing storage" begin
+    v = zeros(4)
+    m = reshape(v, 2, 2)
+    cv, cm = DiffCache(v), DiffCache(m)
+    @test all(overlapderivs(cv, cm, (2,), (2, 1)) .≈ 6)
+    resize!(cv, 1000)
+    @test pointer(v) != pointer(m)
+    @test all(overlapderivs(cm, cm, (2, 1), (2, 1)) .≈ 6)
+    @test all(overlapderivs(cv, cv, (1000,), (1000,)) .≈ 6)
+    @test all(overlapderivs(cm, cm, (2, 1), (2, 1)) .≈ 6)
+end
+
+@noinline function differentiated_workspace()
+    u = zeros(4)
+    @test all(overlapderivs(DiffCache(u), DiffCache(u), (2,), (2,)) .≈ 6)
+    return WeakRef(u)
+end
+
+@testset "Shadows of Const caches do not keep their workspaces alive" begin
+    ref = differentiated_workspace()
+    for _ in 1:3
+        GC.gc()
+    end
+    @test ref.value === nothing
 end
