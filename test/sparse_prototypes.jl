@@ -273,6 +273,21 @@ end
     fill!(cache, 1.0)
     @test findnz(tracer_workspace)[1] == 1:n
     @test all(isone, cache.du)
+
+    # Index types without `typemax`.
+    cache = make_cache(SparseMatrixCSC{Float64, BigInt}(proto))
+    workspace = get_tmp(cache, D)
+    @test fill!(cache, 1.0) === cache
+    @test workspace isa SparseMatrixCSC{D, BigInt}
+    @test nnz(workspace) == n^2
+    @test all(isone, workspace)
+
+    # Index types too small to store every entry. (`fill!` of the primal
+    # workspace throws first, so this calls the workspace fill directly.)
+    workspace = SparseMatrixCSC{D, Int8}(bidiagonal_prototype(12))
+    @test_throws "cannot store all 12×12 entries of a sparse matrix with Int8 indices" PreallocationTools._fill_entries!(
+        workspace, 1.0
+    )
 end
 
 @testset "resize! of a sparse $name" for (name, make_cache) in CACHE_CONSTRUCTORS
@@ -365,7 +380,7 @@ end
 
     # Index arrays shared with the source (as from `Enzyme.make_zero`) see the
     # entries stored in the source later, but the stored values do not.
-    msg = "the shadow of a sparse workspace has 2 stored values, but the workspace has 3 stored entries"
+    msg = "the shadow of a sparse workspace has 2 stored values, but the workspace has 3;"
     A = sparse([1, 2], [1, 2], [1.0, 2.0], 3, 3)
     dest = SparseMatrixCSC(3, 3, A.colptr, A.rowval, [5.0, 6.0])
     @test match!(dest, A) === dest
@@ -377,6 +392,26 @@ end
     dest = SparseVector(3, v.nzind, [5.0, 6.0])
     v[3] = 3.0
     @test_throws msg match!(dest, v)
+    # Neither do they see entries removed from the source.
+    msg = "the shadow of a sparse workspace has 2 stored values, but the workspace has 1;"
+    A = sparse([1, 2], [1, 2], [0.0, 2.0], 3, 3)
+    dest = SparseMatrixCSC(3, 3, A.colptr, A.rowval, [5.0, 6.0])
+    dropzeros!(A)
+    @test_throws msg match!(dest, A)
+    @test nonzeros(dest) == [5.0, 6.0]
+    v = sparsevec([1, 2], [0.0, 2.0], 3)
+    dest = SparseVector(3, v.nzind, [5.0, 6.0])
+    dropzeros!(v)
+    @test_throws msg match!(dest, v)
+
+    # Buffers longer than those of the source are trimmed to its stored entries.
+    A = sparse([1, 2], [1, 2], [1.0, 2.0], 3, 3)
+    dest = copy(A)
+    push!(rowvals(dest), 3)
+    push!(nonzeros(dest), 7.0)
+    @test match!(dest, A) === dest
+    @test length(rowvals(dest)) == length(nonzeros(dest)) == 2
+    @test findnz(dest) == ([1, 2], [1, 2], [0.0, 0.0])
 
     match_allocs(dest, src) = (match!(dest, src); @allocated match!(dest, src))
     @testset "Unchanged patterns of $n stored entries match without allocating" for n in (10, 10_000)

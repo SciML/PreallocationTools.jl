@@ -468,7 +468,7 @@ end
     @test bx ≈ [4, 6]
 end
 
-const STALE_SHADOW = "entries were stored in the workspace after the shadow was created"
+const STALE_SHADOW = "the stored pattern of the workspace changed after the shadow was created"
 
 @testset "Sparse shadow created before the stored pattern grows, $name" for (name, make_cache) in (
         ("DiffCache", DiffCache), ("FixedSizeDiffCache", FixedSizeDiffCache),
@@ -496,6 +496,34 @@ const STALE_SHADOW = "entries were stored in the workspace after the shadow was 
         @test d ≈ 6
         Enzyme.autodiff(Reverse, storedfun, Active, Duplicated(u, bu), Duplicated(cache, make_shadow(cache)))
         @test bu ≈ [2, 0, 6]
+    end
+end
+
+storedvals(u, cache) = (storedfun(u, cache); copy(nonzeros(get_tmp(cache, u))))
+
+@testset "Sparse shadow created before the stored pattern shrinks, $name" for (name, make_cache) in (
+        ("DiffCache", DiffCache), ("FixedSizeDiffCache", FixedSizeDiffCache),
+    )
+    u = [1.0, 2.0, 3.0]
+    for make_shadow in (Enzyme.make_zero, zero)
+        cache = make_cache(sparse([1, 3], [1, 3], [0.0, 1.0], 3, 3))
+        shadow = make_shadow(cache)
+        dropzeros!(cache.du)
+        @test_throws STALE_SHADOW Enzyme.autodiff(
+            Forward, storedvals, Duplicated(u, [0.0, 0, 1]), Duplicated(cache, shadow)
+        )
+        bu = zeros(3)
+        @test_throws STALE_SHADOW Enzyme.autodiff(
+            Reverse, storedfun, Active, Duplicated(u, bu), Duplicated(cache, shadow)
+        )
+        @test length(nonzeros(shadow.du)) == 2
+
+        d = only(
+            Enzyme.autodiff(
+                Forward, storedvals, Duplicated(u, [0.0, 0, 1]), Duplicated(cache, make_shadow(cache))
+            )
+        )
+        @test d == [6.0]
     end
 end
 

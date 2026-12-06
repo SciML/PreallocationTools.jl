@@ -43,8 +43,10 @@ function PreallocationTools._fill_entries!(A::SparseMatrixCSC, x)
     xT = convert(eltype(A), x)
     m, n = size(A)
     colptr, rowval, nzval = getcolptr(A), rowvals(A), nonzeros(A)
-    m * n < typemax(eltype(colptr)) ||
-        throw(ArgumentError("cannot store all $m×$n entries of a sparse matrix with $(eltype(colptr)) indices"))
+    Ti = eltype(colptr)
+    # `colptr[end]` becomes `m * n + 1`, which must fit in the index type.
+    !applicable(typemax, Ti) || m * n < typemax(Ti) ||
+        throw(ArgumentError("cannot store all $m×$n entries of a sparse matrix with $Ti indices"))
     resize!(rowval, m * n)
     resize!(nzval, m * n)
     k = 0
@@ -96,19 +98,22 @@ function PreallocationTools._match_stored_pattern!(dest, src)
     return dest
 end
 
-# Compares only the stored indices, since the stored values of a workspace may
-# be unassigned references until the caller writes them. When `dest` has the
-# index arrays of `src` (as Enzyme passes user-supplied shadows to rules, and as
+# Compares the stored indices and the buffer lengths, but not the stored values,
+# which may be unassigned references until the caller writes them. Equal buffer
+# lengths are required because the shadow of `nonzeros(src)` is `nonzeros(dest)`,
+# so tangents derived from it have its length. When `dest` has the index arrays
+# of `src` (as Enzyme passes user-supplied shadows to rules, and as
 # `Enzyme.make_zero` creates them), only the length of its stored values shows
-# whether entries were stored in `src` after `dest` was created.
+# whether the stored pattern of `src` changed after `dest` was created.
 function _same_stored_pattern(dest::SparseMatrixCSC, src::SparseMatrixCSC)
-    n = nnz(src)
+    length(nonzeros(dest)) == length(nonzeros(src)) || return false
+    length(rowvals(dest)) == length(rowvals(src)) || return false
     getcolptr(dest) == getcolptr(src) || return false
-    length(nonzeros(dest)) >= n && length(rowvals(dest)) >= n || return false
+    n = nnz(src)
     return view(rowvals(dest), 1:n) == view(rowvals(src), 1:n)
 end
 function _same_stored_pattern(dest::SparseVector, src::SparseVector)
-    return length(nonzeros(dest)) >= nnz(src) && rowvals(dest) == rowvals(src)
+    return length(nonzeros(dest)) == length(nonzeros(src)) && rowvals(dest) == rowvals(src)
 end
 
 # A `dest` with the index arrays of `src` cannot get the pattern of `src`: the
@@ -119,8 +124,8 @@ function _check_unshared_indices(shared, dest, src)
     throw(
         ArgumentError(
             "the shadow of a sparse workspace has $(length(nonzeros(dest))) stored values, \
-            but the workspace has $(nnz(src)) stored entries; entries were stored in \
-            the workspace after the shadow was created. Create the shadow (e.g. with \
+            but the workspace has $(length(nonzeros(src))); the stored pattern of the \
+            workspace changed after the shadow was created. Create the shadow (e.g. with \
             `Enzyme.make_zero`) after the stored pattern of the workspace changes."
         )
     )
