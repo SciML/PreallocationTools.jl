@@ -128,7 +128,44 @@ end
         @test workspace[firstindex(workspace)] == one(D)
         @test lookup_allocs(reshape(cache, length(u)), D) == 0
     end
-    @test findnz(parent(parent(get_tmp(reshape(DiffCache(v), 3, 4), D))))[1] == [2, 7]
+    reshaped_v = get_tmp(reshape(DiffCache(v), 3, 4), D)
+    @test parent(reshaped_v) isa SparseVector{D, Int}
+    @test findnz(parent(reshaped_v))[1] == [2, 7]
+end
+
+@testset "Reshapes of a sparse DiffCache are independent of lookup order" begin
+    D = ForwardDiff.Dual{Nothing, Float64, 2}
+    A = sparse([2, 4], [1, 1], [0.0, 7.0], 4, 1)
+    v = sparsevec([2, 4], [0.0, 7.0], 4)
+    for (u, reshape_cache) in (
+            (A, c -> reshape(reshape(c, 4), 2, 2)),
+            (v, c -> reshape(c, 4)),
+        )
+        for original_first in (true, false)
+            cache = DiffCache(copy(u))
+            reshaped = reshape_cache(cache)
+            if original_first
+                workspace = @inferred get_tmp(cache, D)
+                reshaped_workspace = @inferred get_tmp(reshaped, D)
+            else
+                reshaped_workspace = @inferred get_tmp(reshaped, D)
+                workspace = @inferred get_tmp(cache, D)
+            end
+            @test size(workspace) == size(u)
+            @test size(reshaped_workspace) == size(reshaped.du)
+            # The stored zero at index 2 is part of the pattern.
+            @test findnz(workspace)[1] == [2, 4]
+            @test all(iszero, nonzeros(workspace))
+            @test get_tmp(cache, D) === workspace
+            @test get_tmp(reshaped, D) === reshaped_workspace
+            @test lookup_allocs(reshaped, D) == 0
+            # Writes through either shape appear in the other.
+            workspace[3] = one(D)
+            @test reshaped_workspace[3] == one(D)
+            reshaped_workspace[4] = 2 * one(D)
+            @test workspace[4] == 2 * one(D)
+        end
+    end
 end
 
 @testset "Three-dimensional reshape of a sparse DiffCache" begin

@@ -364,14 +364,15 @@ function _shaped_typed_tmp(dc, ::Type{T}) where {T}
     return _reshape_workspace(buf::_workspace_type(proto, T), dc.du)
 end
 
-# The array whose shape the stored workspaces have; inverts `_resizeable_reshape`.
+# The array whose shape the stored workspaces have. `reshape(dc, dims)` uses
+# `Base.reshape` for sparse-backed caches, which reshapes the parent of a
+# `ReshapedArray` and returns a vector unchanged when reshaped to its length, so
+# all reshapes of a cache share this prototype.
 _workspace_prototype(du) = du
-_workspace_prototype(du::Base.ReshapedArray) = _unslice(parent(du))
-_unslice(a) = a
-_unslice(a::SubArray{<:Any, 1, <:AbstractVector, <:Tuple{Base.Slice}}) = parent(a)
+_workspace_prototype(du::Base.ReshapedArray) = _workspace_prototype(parent(du))
 
 _reshape_workspace(buf, du) = buf
-_reshape_workspace(buf, du::Base.ReshapedArray) = _resizeable_reshape(buf, size(du))
+_reshape_workspace(buf, du::Base.ReshapedArray) = reshape(buf, size(du))
 
 # The compiler resolves this to a constant, and `:removable` lets it delete the
 # runtime allocation (same pattern as `_typed_buffer_type`). The SparseArrays
@@ -512,7 +513,8 @@ element types with `dc`; `get_tmp` returns them reshaped to `dims`.
 """
 function Base.reshape(dc::DiffCache, dims::Tuple{Vararg{Integer}})
     shape = map(Int, dims)
-    return DiffCache(_resizeable_reshape(dc.du, shape), dc.dual_du, dc.typed_du, dc.warn_on_resize)
+    du = _flat_dual_storage(dc.du) ? _resizeable_reshape(dc.du, shape) : reshape(dc.du, shape)
+    return DiffCache(du, dc.dual_du, dc.typed_du, dc.warn_on_resize)
 end
 
 Base.reshape(dc::DiffCache, dims::Integer...) = reshape(dc, dims)

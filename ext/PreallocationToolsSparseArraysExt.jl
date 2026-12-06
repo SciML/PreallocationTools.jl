@@ -116,12 +116,14 @@ end
 # them would leave the array that `dest` came from with inconsistent buffers.
 function _check_unshared_indices(shared, dest, src)
     shared || return nothing
-    throw(ArgumentError(
-        "the shadow of a sparse workspace has $(length(nonzeros(dest))) stored values, \
-        but the workspace has $(nnz(src)) stored entries; entries were stored in \
-        the workspace after the shadow was created. Create the shadow (e.g. with \
-        `Enzyme.make_zero`) after the stored pattern of the workspace changes."
-    ))
+    throw(
+        ArgumentError(
+            "the shadow of a sparse workspace has $(length(nonzeros(dest))) stored values, \
+            but the workspace has $(nnz(src)) stored entries; entries were stored in \
+            the workspace after the shadow was created. Create the shadow (e.g. with \
+            `Enzyme.make_zero`) after the stored pattern of the workspace changes."
+        )
+    )
 end
 
 # `copyto!` between sparse arrays of equal size copies the stored pattern,
