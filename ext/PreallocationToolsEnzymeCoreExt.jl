@@ -20,18 +20,20 @@ using EnzymeCore: EnzymeRules, Annotation, Const, Duplicated, BatchDuplicated,
 #     must NOT alias any memory the primal uses: in particular reusing
 #     `dc.dual_du` would collide with ForwardDiff's dual buffer when Enzyme is
 #     differentiating over ForwardDiff code. Instead, a persistent shadow cache
-#     is kept per primal cache (weakly keyed so it is freed with the cache).
-#     Persistence matters: two `get_tmp` calls on the same cache alias the same
-#     primal buffer, so their shadows must alias each other as well.
+#     is kept per family of aliasing primal caches (weakly keyed so it is freed
+#     with them). Persistence matters: two `get_tmp` calls on the same cache, or
+#     on a cache and its `reshape`, alias the same primal buffer, so their
+#     shadows must alias each other as well.
 
 const SupportedCache = Union{DiffCache, FixedSizeDiffCache, LazyBufferCache}
 
-# Maps objectid(shadowkey(cache)) => (WeakRef(shadowkey(cache)), shadow caches,
-# one per batch lane). Keying must be by identity — the key object is the
-# primal buffer, which is mutated between lookups, so anything hash/isequal
-# based (e.g. WeakKeyDict) would miss. The WeakRef guards against objectid
-# reuse after the original key is garbage collected; dead entries are purged
-# whenever a new cache is registered.
+# Maps objectid(shadowkey(cache)) => (WeakRef(shadowkey(cache)), shadow lanes
+# for forward mode, shadow lanes for reverse mode), one lane per batch index.
+# Keying must be by identity — the key object is mutated between lookups, so
+# anything hash/isequal based (e.g. WeakKeyDict) would miss — and the key must
+# be mutable, or the WeakRef to it can be cleared while the cache is alive. The
+# WeakRef guards against objectid reuse after the key is garbage collected;
+# dead entries are purged whenever a new cache is registered.
 # Forward-mode and reverse-mode rule applications use disjoint lane vectors.
 # Under nested differentiation, an outer pass applies these rules to the
 # `get_tmp` calls inside the (already-transformed) inner rule bodies, so the
@@ -44,10 +46,22 @@ const SupportedCache = Union{DiffCache, FixedSizeDiffCache, LazyBufferCache}
 const CONST_CACHE_SHADOWS = Dict{UInt, Tuple{WeakRef, Vector{Any}, Vector{Any}}}()
 const CONST_CACHE_SHADOWS_LOCK = ReentrantLock()
 
-# Key on a mutable field that is shared by everything aliasing the same
-# underlying storage.
-shadowkey(dc::Union{DiffCache, FixedSizeDiffCache}) = dc.du
+# `reshape(dc, dims)` shares `typed_du` (and `dual_du` and the storage of `du`)
+# with `dc`, so `typed_du` identifies a family of caches whose buffers alias.
+shadowkey(dc::Union{DiffCache, FixedSizeDiffCache}) = dc.typed_du
 shadowkey(b::LazyBufferCache) = b.bufs
+
+# The primal workspace that the `du` of every reshape of a cache wraps:
+# `reshape(dc, dims)` wraps `dc.du` in `Base.reshape`, which reshapes the parent
+# of a `ReshapedArray`, and dense vectors additionally in `view(du, :)`.
+# `rewrap(du, root)` applies the wrappers of `du` to `root` instead, so that a
+# shadow `rewrap(du, sroot)` of `du` aliases `sroot` as `du` aliases its root.
+familyroot(du) = du
+familyroot(du::Base.ReshapedArray) = familyroot(parent(du))
+familyroot(du::SubArray{<:Any, 1, <:AbstractVector, <:Tuple{Base.Slice}}) = familyroot(parent(du))
+rewrap(du, root) = root
+rewrap(du::Base.ReshapedArray, root) = reshape(rewrap(parent(du), root), size(du))
+rewrap(du::SubArray{<:Any, 1, <:AbstractVector, <:Tuple{Base.Slice}}, root) = view(rewrap(parent(du), root), :)
 
 # `warn_on_resize = false`: the primal cache already warns if it is enlarged;
 # a second warning from the hidden shadow cache would be confusing.
@@ -56,12 +70,16 @@ shadowkey(b::LazyBufferCache) = b.bufs
 # functions returning immutable structs with mixed pointer/isbits fields on
 # Julia <= 1.11 (sret+returnroots CallingConventionMismatchError); inlined
 # into `constshadow` no such function exists in the module.
-@inline makeshadow(dc::DiffCache) = DiffCache(
-    PreallocationTools._zero_primal(dc.du), zero(dc.dual_du), Dict{DataType, Any}(), false
+@inline makeshadow(dc::DiffCache, root = dc.du) = DiffCache(
+    PreallocationTools._zero_primal(root), zero(dc.dual_du), Dict{DataType, Any}(), false
 )
-@inline makeshadow(dc::FixedSizeDiffCache) = FixedSizeDiffCache(
-    PreallocationTools._zero_primal(dc.du), zero(dc.dual_du), Dict{DataType, Any}()
+@inline makeshadow(dc::FixedSizeDiffCache, root = dc.du) = FixedSizeDiffCache(
+    PreallocationTools._zero_primal(root), zero(dc.dual_du), Dict{DataType, Any}()
 )
+# The shadow of a cache whose family has the shadow `s` (built by `makeshadow`
+# from the family root).
+@inline withdu(s::DiffCache, du) = DiffCache(du, s.dual_du, s.typed_du, false)
+@inline withdu(s::FixedSizeDiffCache, du) = FixedSizeDiffCache(du, s.dual_du, s.typed_du)
 # Called only on shadow buffers that own their storage: registry-owned shadows,
 # whose sparse roots come from `deepcopy` or `similar`, and fresh
 # `LazyBufferCache` buffers. Zeroing the stored values of a sparse root costs
@@ -76,11 +94,6 @@ end
 @inline makeshadow(b::LazyBufferCache) = LazyBufferCache(
     b.sizemap; initializer! = zeroinit!
 )
-
-shadowfits(s::DiffCache, dc::DiffCache) = size(s.du) == size(dc.du)
-shadowfits(s::FixedSizeDiffCache, dc::FixedSizeDiffCache) = size(s.du) == size(dc.du)
-shadowfits(s::LazyBufferCache, b::LazyBufferCache) = true
-shadowfits(s, dc) = false
 
 function purgedeadshadows!()
     return filter!(CONST_CACHE_SHADOWS) do (_, entry)
@@ -105,13 +118,44 @@ function constshadow(cache::SupportedCache, i::Int, rev::Bool)
         while length(lanes) < i
             push!(lanes, nothing)
         end
-        s = lanes[i]
-        if !shadowfits(s, cache)
-            s = makeshadow(cache)
-            lanes[i] = s
-        end
-        return s
+        return laneshadow!(lanes, i, cache)
     end
+end
+
+function laneshadow!(lanes, i, b::LazyBufferCache)
+    s = lanes[i]
+    if s === nothing
+        s = makeshadow(b)
+        lanes[i] = s
+    end
+    return s
+end
+
+# Each lane holds the family root it was built for and the shadow of a cache
+# whose `du` is that root. A root of a different size is the same vector
+# after `resize!`, which leaves the existing shadows of the family stale, so the
+# shadow is rebuilt. A different root of the same length is a reshape of a dense
+# `Array` (which `Base.reshape` returns unwrapped) and is derived from the
+# stored shadow, which it then aliases.
+function laneshadow!(lanes, i, dc::Union{DiffCache, FixedSizeDiffCache})
+    root = familyroot(dc.du)
+    lane = lanes[i]
+    if lane === nothing || (lane[1] === root && size(lane[2].du) != size(root))
+        lane = (root, makeshadow(dc, root))
+        lanes[i] = lane
+    end
+    sroot = lane[1] === root ? lane[2].du : derivedroot(lane[2].du, root)
+    return withdu(lane[2], rewrap(dc.du, sroot))
+end
+
+function derivedroot(sroot, root)
+    length(sroot) == length(root) || throw(
+        ArgumentError(
+            "cannot derive an Enzyme shadow for a workspace of size $(size(root)) \
+            from one of size $(size(sroot)) that shares its cache storage"
+        )
+    )
+    return reshape(sroot, size(root))
 end
 
 shadowcache(dc::Const, i::Int, rev::Bool) = constshadow(dc.val, i, rev)

@@ -572,3 +572,47 @@ end
         @test all(iszero, nonzeros(S))
     end
 end
+
+# Writes through `c1` and reads the same entry through `c2`.
+function aliasfun(x, c1, c2, ::Val{reversed}) where {reversed}
+    P, Q = reversed ? (get_tmp(c2, x), get_tmp(c1, x)) : (get_tmp(c1, x), get_tmp(c2, x))
+    P[2] = x[1]^2
+    return Q[2]
+end
+
+@testset "Reshapes of a Const $name share shadows" for (name, proto) in (
+        ("sparse matrix", spdiagm(-1 => ones(1), 0 => zeros(2))),
+        ("dense matrix", zeros(2, 2)), ("dense vector", zeros(4)),
+    )
+    # Each lookup order makes either cache the first one to get a shadow.
+    for reversed in (false, true), dims in ((4,), (2, 2), (1, 4))
+        cache = DiffCache(copy(proto))
+        args = (Const(cache), Const(reshape(cache, dims)), Const(Val(reversed)))
+        d = only(Enzyme.autodiff(Forward, aliasfun, Duplicated([3.0], [1.0]), args...))
+        @test d ≈ 6
+        bx = [0.0]
+        Enzyme.autodiff(Reverse, aliasfun, Active, Duplicated([3.0], bx), args...)
+        @test bx ≈ [6]
+    end
+end
+
+# Collects garbage between two lookups of the same cache.
+function gcfun(x, cache)
+    P = get_tmp(cache, x)
+    P[2] = x[1]^2
+    GC.gc()
+    return get_tmp(cache, x)[2]
+end
+
+@testset "Shadows of Const caches with immutable workspaces survive GC" begin
+    for cache in (
+            DiffCache(view(spdiagm(-1 => ones(2), 0 => zeros(3)), 1:2, 1:2)),
+            reshape(DiffCache(spdiagm(-1 => ones(1), 0 => zeros(2))), 4),
+        )
+        d = only(Enzyme.autodiff(Forward, gcfun, Duplicated([3.0], [1.0]), Const(cache)))
+        @test d ≈ 6
+        bx = [0.0]
+        Enzyme.autodiff(Reverse, gcfun, Active, Duplicated([3.0], bx), Const(cache))
+        @test bx ≈ [6]
+    end
+end
