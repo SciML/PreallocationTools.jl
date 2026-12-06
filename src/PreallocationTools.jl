@@ -987,12 +987,23 @@ function _fill_typed!(typed_du::Dict{DataType, Any}, val)
 end
 
 # Filling a sparse array with zero keeps its stored pattern, and filling it with
-# a nonzero value stores every entry. Sparse workspaces test `val` rather than
-# `convert(eltype(buf), val)` for zero, because `fill!` on a sparse array tests
-# the converted value, and for sparsity tracers that test does not return a `Bool`.
+# a nonzero value stores every entry.
 function _fill_workspace!(buf, val)
     _sparse_backed(typeof(buf)) || return fill!(buf, val)
-    return iszero(val) ? _fill_stored!(buf, val) : _fill_entries!(buf, val)
+    return _fill_iszero(eltype(buf), val) ? _fill_stored!(buf, val) : _fill_entries!(buf, val)
+end
+
+# Like `fill!` on a sparse array, tests `convert(T, val)` for zero. Global
+# sparsity tracers carry no value, so `iszero` of a tracer throws (or need not
+# return a `Bool`); for them, `val` itself is tested.
+function _fill_iszero(::Type{T}, val) where {T}
+    valT = convert(T, val)
+    z = try
+        iszero(valT)
+    catch
+        return iszero(val)::Bool
+    end
+    return z isa Bool ? z : iszero(val)::Bool
 end
 
 """

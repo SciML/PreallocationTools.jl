@@ -20,6 +20,13 @@ function rhs!(du, u, cache)
     return du
 end
 
+# A value that converts to `Float64` and to `Dual`s, but has no `zero` method.
+struct Convertible
+    x::Float64
+end
+Base.convert(::Type{Float64}, c::Convertible) = c.x
+Base.convert(::Type{ForwardDiff.Dual{T, V, N}}, c::Convertible) where {T, V, N} = ForwardDiff.Dual{T, V, N}(c.x)
+
 construction_allocs(make_cache, u) = (make_cache(u); @allocated make_cache(u))
 lookup_allocs(cache, ::Type{T}) where {T} = (get_tmp(cache, T); @allocated get_tmp(cache, T))
 lookup_allocs(cache, u) = (get_tmp(cache, u); @allocated get_tmp(cache, u))
@@ -273,6 +280,15 @@ end
     fill!(cache, 1.0)
     @test findnz(tracer_workspace)[1] == 1:n
     @test all(isone, cache.du)
+
+    # Values without `zero` that convert to the element types of the workspaces
+    # are tested for zero after conversion, as `fill!` on a sparse array does.
+    for (val, stored) in ((Convertible(1), n^2), (Convertible(0), nnz(proto)))
+        cache = make_cache(proto)
+        workspace = get_tmp(cache, D)
+        @test fill!(cache, val) === cache
+        @test nnz(workspace) == stored
+    end
 
     # Index types without `typemax`.
     cache = make_cache(SparseMatrixCSC{Float64, BigInt}(proto))
