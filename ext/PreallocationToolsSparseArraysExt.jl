@@ -8,8 +8,8 @@ const SparseCSC = Union{SparseMatrixCSC, SparseVector}
 
 # Sparse arrays keep their stored values in a `Vector`, which cannot wrap a
 # reinterpreted view of `dual_du`. `PreallocationTools._sparse_backed` extends
-# this to wrappers of sparse arrays (views, reshapes, transposes).
-PreallocationTools._sparse_backed(::Type{<:SparseCSC}) = true
+# this to wrappers of sparse arrays (views, reshapes, transposes, ...).
+PreallocationTools._sparse_backed(::SparseCSC) = true
 
 # `similar` of these keeps the stored pattern; the type is computed without
 # allocating a sparse array per lookup.
@@ -18,6 +18,15 @@ function PreallocationTools._workspace_type(::SparseMatrixCSC{<:Any, Ti}, ::Type
 end
 function PreallocationTools._workspace_type(::SparseVector{<:Any, Ti}, ::Type{T}) where {T, Ti}
     return SparseVector{T, Ti}
+end
+
+# The result of the generic `_workspace_prototype` for these, computed without
+# constructing a `ReshapedArray`.
+PreallocationTools._workspace_prototype(du::SparseCSC) = du
+function PreallocationTools._workspace_prototype(
+        du::Base.ReshapedArray{<:Any, <:Any, <:SparseCSC}
+    )
+    return parent(du)
 end
 
 # Setting the stored values of the sparse root keeps the pattern and costs

@@ -20,18 +20,20 @@ Use `get_tmp(cache, u)` to retrieve the cache matching the element type of `u`.
 advance and the cache size does not need to grow during differentiation.
 
 For `SparseMatrixCSC` and `SparseVector` prototypes, including views, reshapes,
-and transposes of them, `dual_du` is empty and the chunk size is not used. The
-workspace for each dual type is allocated with `similar` on the first `get_tmp`
-call for that type; for a reshape, `similar` is applied to its parent and the
-workspace is reshaped. When `similar` produces a sparse array, the workspace
-uses sparse storage, so the memory scales with the number of stored entries.
-For `SparseMatrixCSC` and `SparseVector` prototypes and reshapes of them, the
-workspace has the stored pattern that the primal workspace `du` has at that
-call; entries stored in `du` later are not added to it. `zero` and `copy` of a
-cache, as well as the shadow caches used by Enzyme, copy the whole sparse array
-underlying a view, because Enzyme requires shadows with the stored pattern of
-that array. Other sparse array types use [`dualarraycreator`](@ref) like dense
-arrays.
+transposes, and other wrappers of them whose `parent` leads to the sparse
+array, `dual_du` is empty and the chunk size is not used. The workspace for
+each dual type is allocated with `similar` on the first `get_tmp` call for that
+type; for a reshape, or a wrapper that `reshape` unwraps (such as an
+`OffsetArray`), `similar` is applied to the array that `reshape` acts on and
+the workspace is reshaped to the axes of `du`. When `similar` produces a sparse
+array, the workspace uses sparse storage, so the memory scales with the number
+of stored entries. For `SparseMatrixCSC` and `SparseVector` prototypes and
+these reshapes and wrappers of them, the workspace has the stored pattern that
+the primal workspace `du` has at that call; entries stored in `du` later are not
+added to it. `zero` and `copy` of a cache, as well as the shadow caches used by
+Enzyme, copy the whole sparse array underlying a view, because Enzyme requires
+shadows with the stored pattern of that array. Other sparse array types use
+[`dualarraycreator`](@ref) like dense arrays.
 
 For vector-backed caches, `resize!(cache, n)` resizes the primal, dual, and
 nested-dual scratch storage and returns `cache`. Resizing a cache whose primal
@@ -267,16 +269,19 @@ algorithms are expected to resize the cache.
 [SparseConnectivityTracer.jl](https://github.com/adrhill/SparseConnectivityTracer.jl/).
 
 For `SparseMatrixCSC` and `SparseVector` prototypes, including views, reshapes,
-and transposes of them, `dual_du` is empty and the workspaces for other element
-types are allocated with `similar` on first use; for a reshape, `similar` is
-applied to its parent and the workspace is reshaped. When `similar` produces a
-sparse array, the workspace uses sparse storage, so the memory scales with the
-number of stored entries. For `SparseMatrixCSC` and `SparseVector` prototypes
-and reshapes of them, each workspace has the stored pattern that the primal
-workspace `du` has when that workspace is allocated; entries stored in `du`
-later are not added to it. `zero` and `copy` of a cache, as well as the shadow
-caches used by Enzyme, copy the whole sparse array underlying a view, because
-Enzyme requires shadows with the stored pattern of that array.
+transposes, and other wrappers of them whose `parent` leads to the sparse
+array, `dual_du` is empty and the workspaces for other element types are
+allocated with `similar` on first use; for a reshape, or a wrapper that
+`reshape` unwraps (such as an `OffsetArray`), `similar` is applied to the array
+that `reshape` acts on and the workspace is reshaped to the axes of `du`. When
+`similar` produces a sparse array, the workspace uses sparse storage, so the
+memory scales with the number of stored entries. For `SparseMatrixCSC` and
+`SparseVector` prototypes and these reshapes and wrappers of them, each
+workspace has the stored pattern that the primal workspace `du` has when that
+workspace is allocated; entries stored in `du` later are not added to it.
+`zero` and `copy` of a cache, as well as the shadow caches used by Enzyme, copy
+the whole sparse array underlying a view, because Enzyme requires shadows with
+the stored pattern of that array.
 
 For vector-backed caches, `resize!(cache, n)` resizes the primal and
 nested-dual scratch storage while preserving the current dual-storage capacity
@@ -334,16 +339,19 @@ _parameterless_type(x) = typeof(x).name.wrapper
 # of `u` by `_restructure`. Sparse arrays cannot wrap such a buffer (they store
 # their values in a `Vector`), so sparse-backed arrays get persistent workspaces
 # of their own shape from `_shaped_typed_tmp`, and their `dual_du` stays empty.
-_flat_dual_storage(u) = !_sparse_backed(typeof(u))
+_flat_dual_storage(u) = !_sparse_backed(u)
 
-# Whether `A` or one of its parents (views, reshapes, transposes) is a
+# Whether `A` or one of its parents, found by following `parent` through
+# wrappers (views, reshapes, transposes, `OffsetArray`s, ...), is a
 # `SparseMatrixCSC` or `SparseVector`. The SparseArrays extension adds the
 # methods that return `true`. Other sparse array types keep the dense dual
 # storage from `dualarraycreator`, which extensions owning them can customize.
-function _sparse_backed(::Type{A}) where {A}
-    P = ArrayInterface.parent_type(A)
-    return P !== A && _sparse_backed(P)
-end
+# The result depends only on the type of `A`, so it is resolved at compile time.
+_sparse_backed(A) = false
+_sparse_backed(A::AbstractArray) = _sparse_backed_parent(A, parent(A))
+# `parent` returns its argument for arrays that wrap no other array.
+_sparse_backed_parent(::A, ::A) where {A} = false
+_sparse_backed_parent(A, P) = _sparse_backed(P)
 
 # Provided by the SparseArrays extension; called only for sparse-backed arrays.
 function _fill_stored! end
@@ -361,18 +369,25 @@ function _shaped_typed_tmp(dc, ::Type{T}) where {T}
     if buf === nothing
         buf = dc.typed_du[T] = _zero_stored!(similar(proto, T))
     end
-    return _reshape_workspace(buf::_workspace_type(proto, T), dc.du)
+    return _reshape_workspace(buf::_workspace_type(proto, T), dc.du, proto)
 end
 
 # The array whose shape the stored workspaces have. `reshape(dc, dims)` uses
-# `Base.reshape` for sparse-backed caches, which reshapes the parent of a
-# `ReshapedArray` and returns a vector unchanged when reshaped to its length, so
-# all reshapes of a cache share this prototype.
-_workspace_prototype(du) = du
-_workspace_prototype(du::Base.ReshapedArray) = _workspace_prototype(parent(du))
+# `Base.reshape` for sparse-backed caches, so all reshapes of a cache share the
+# array that `Base.reshape` acts on, which is found here by reshaping `du` to a
+# vector: `Base.reshape` reshapes the parent of a `ReshapedArray`, returns a
+# vector unchanged when reshaped to its length, and may unwrap other wrappers
+# (e.g. it reshapes the parent of an `OffsetArray`).
+_workspace_prototype(du) = _unreshaped(reshape(du, length(du)))
 
-_reshape_workspace(buf, du) = buf
-_reshape_workspace(buf, du::Base.ReshapedArray) = reshape(buf, size(du))
+_unreshaped(a) = a
+_unreshaped(a::Base.ReshapedArray) = parent(a)
+
+# The workspace `buf` of `proto` with the axes of `du`. Reshaping `du` to a
+# vector returns or wraps `du` itself unless `du` is a reshape or a wrapper that
+# `reshape` unwraps, so a `du` of the type of `proto` is `proto`.
+_reshape_workspace(buf, ::P, ::P) where {P} = buf
+_reshape_workspace(buf, du, proto) = reshape(buf, axes(du))
 
 # The compiler resolves this to a constant, and `:removable` lets it delete the
 # runtime allocation (same pattern as `_typed_buffer_type`). The SparseArrays
@@ -387,7 +402,7 @@ end
 # The copy of the root is required for Enzyme shadows, whose stored values
 # Enzyme indexes with positions in the stored pattern of the primal root.
 function _zero_primal(du)
-    return if _sparse_backed(typeof(du))
+    return if _sparse_backed(du)
         _zero_stored!(deepcopy(du))
     else
         zero(du)
@@ -396,7 +411,7 @@ end
 
 # Primal workspace of `copy(cache)`; like `_zero_primal`, keeps the wrapper type
 # and the stored pattern of sparse-backed arrays.
-_copy_primal(du) = _sparse_backed(typeof(du)) ? deepcopy(du) : copy(du)
+_copy_primal(du) = _sparse_backed(du) ? deepcopy(du) : copy(du)
 
 # Stored values from `similar` are uninitialized, and sparse operations read them.
 _zero_stored!(buf) = _fill_stored!(buf, zero(eltype(buf)))
@@ -989,7 +1004,7 @@ end
 # Filling a sparse array with zero keeps its stored pattern, and filling it with
 # a nonzero value stores every entry.
 function _fill_workspace!(buf, val)
-    _sparse_backed(typeof(buf)) || return fill!(buf, val)
+    _sparse_backed(buf) || return fill!(buf, val)
     return _fill_iszero(eltype(buf), val) ? _fill_stored!(buf, val) : _fill_entries!(buf, val)
 end
 

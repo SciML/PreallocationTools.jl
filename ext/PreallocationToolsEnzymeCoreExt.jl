@@ -84,7 +84,8 @@ const CONST_CACHE_SHADOWS = Dict{UInt, FamilyShadows}()
 # refers to it, and it holds its root, so neither the objectid nor the data
 # pointer of a live root is reused. Lookups check `sharesstorage`, so colliding
 # keys (e.g. hash collisions of immutable roots, or data pointers recorded
-# before a `resize!`) only add entries to the list.
+# before a `resize!`) only add entries to the list. A dense root not found by
+# its keys is compared with all live roots (see `findprimal`).
 const PRIMAL_SHADOWS = Dict{UInt, Vector{WeakRef}}()
 const CONST_CACHE_SHADOWS_LOCK = ReentrantLock()
 
@@ -106,7 +107,9 @@ end
 # `rewrap(du, root, sroot)` applies the wrappers between `du` and its family
 # root `root` to `sroot` instead, so that the shadow it returns aliases `sroot`
 # as `du` aliases `root`. Wrappers are rebuilt with `Adapt.adapt`, which
-# packages extend for their own wrapper types.
+# packages extend for their own wrapper types. The type check below cannot
+# detect a wrapper rebuilt with different field values; the Adapt compat bound
+# (4.6.1) ensures that `Symmetric` and `Hermitian` keep their `uplo`.
 struct ReplaceRoot{R, S}
     root::R
     sroot::S
@@ -147,7 +150,7 @@ end
 # `LazyBufferCache` buffers. Zeroing the stored values of a sparse root costs
 # O(stored entries), whereas `fill!` on a wrapper visits every index.
 function zeroinit!(buf)
-    return if PreallocationTools._sparse_backed(typeof(buf))
+    return if PreallocationTools._sparse_backed(buf)
         PreallocationTools._zero_stored!(buf)
     else
         fill!(buf, zero(eltype(buf)))
@@ -258,12 +261,27 @@ storagekeys(root::Array) = isempty(root) ? (objectid(root),) : (objectid(root), 
 
 function findprimal(root)
     for key in storagekeys(root)
-        refs = get(PRIMAL_SHADOWS, key, nothing)
-        refs === nothing && continue
-        for ref in refs
-            primal = ref.value
-            primal isa PrimalShadows && sharesstorage(primal.root, root) && return primal
-        end
+        primal = findprimal(root, get(PRIMAL_SHADOWS, key, nothing))
+        primal === nothing || return primal
+    end
+    # A registered dense root that `resize!` reallocated is keyed by its old data
+    # pointer, so a root sharing its new storage is looked up among all live
+    # roots and the match is keyed by the new pointer.
+    root isa Array && !isempty(root) || return nothing
+    for refs in values(PRIMAL_SHADOWS)
+        primal = findprimal(root, refs)
+        primal === nothing && continue
+        push!(get!(Vector{WeakRef}, PRIMAL_SHADOWS, UInt(pointer(root))), WeakRef(primal))
+        return primal
+    end
+    return nothing
+end
+
+findprimal(root, ::Nothing) = nothing
+function findprimal(root, refs::Vector{WeakRef})
+    for ref in refs
+        primal = ref.value
+        primal isa PrimalShadows && sharesstorage(primal.root, root) && return primal
     end
     return nothing
 end
@@ -341,7 +359,7 @@ end
 # `_match_stored_pattern!`). Registry-owned shadows and typed workspaces have
 # index arrays of their own.
 function matchshadow!(sdu, du)
-    return if PreallocationTools._sparse_backed(typeof(du))
+    return if PreallocationTools._sparse_backed(du)
         PreallocationTools._match_stored_pattern!(sdu, du)
     else
         sdu

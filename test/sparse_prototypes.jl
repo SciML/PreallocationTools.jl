@@ -1,4 +1,5 @@
 using PreallocationTools, ForwardDiff, SparseArrays, SparseConnectivityTracer, Test
+using OffsetArrays: OffsetArray
 
 const CACHE_CONSTRUCTORS = (
     "DiffCache" => DiffCache,
@@ -172,6 +173,35 @@ end
             reshaped_workspace[4] = 2 * one(D)
             @test workspace[4] == 2 * one(D)
         end
+    end
+end
+
+@testset "Reshapes of an offset sparse DiffCache share workspaces" begin
+    D = ForwardDiff.Dual{Nothing, Float64, 2}
+    A = sparse([2, 4], [1, 2], [0.0, 7.0], 4, 2)
+    for T in (D, BigFloat), original_first in (true, false)
+        cache = DiffCache(OffsetArray(copy(A), -1, -1))
+        @test isempty(cache.dual_du)
+        reshaped = reshape(cache, length(A))
+        if original_first
+            workspace = @inferred get_tmp(cache, T)
+            reshaped_workspace = @inferred get_tmp(reshaped, T)
+        else
+            reshaped_workspace = @inferred get_tmp(reshaped, T)
+            workspace = @inferred get_tmp(cache, T)
+        end
+        @test axes(workspace) == axes(cache.du)
+        @test axes(reshaped_workspace) == axes(reshaped.du)
+        # Sparse storage with the stored pattern of `A`, including its stored zero.
+        @test parent(reshaped_workspace) isa SparseMatrixCSC{T, Int}
+        @test findnz(parent(reshaped_workspace))[1:2] == ([2, 4], [1, 2])
+        @test lookup_allocs(cache, T) == 0
+        @test lookup_allocs(reshaped, T) == 0
+        # Writes through either cache appear in the other.
+        workspace[1, 0] = one(T)
+        @test reshaped_workspace[2] == one(T)
+        reshaped_workspace[8] = 2 * one(T)
+        @test workspace[3, 1] == 2 * one(T)
     end
 end
 

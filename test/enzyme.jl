@@ -1,6 +1,7 @@
 using Enzyme
 using PreallocationTools
 using ForwardDiff
+using LinearAlgebra: Hermitian, Symmetric
 using OffsetArrays: OffsetArray
 using SparseArrays
 using Test
@@ -692,6 +693,17 @@ end
     @test all(overlapderivs(cache, r, (0, 1), (3,)) .≈ 6)
 end
 
+@testset "Reshapes of a Const cache with an offset sparse workspace" begin
+    S = sparse([2, 4], [1, 2], [0.0, 7.0], 4, 2)
+    # Entry (2, 1) of `S` in each cache; each order looks up either cache first.
+    for reversed in (false, true)
+        cache = DiffCache(OffsetArray(copy(S), -1, -1))
+        r = reshape(cache, 8)
+        derivs = reversed ? overlapderivs(r, cache, (2,), (1, 0)) : overlapderivs(cache, r, (1, 0), (2,))
+        @test all(derivs .≈ 6)
+    end
+end
+
 # `resize!` of a vector sharing its data with a matrix is supported (and
 # reallocates the vector) only on newer Julia versions.
 VERSION >= v"1.12" && @testset "Const caches whose workspaces stop sharing storage" begin
@@ -704,6 +716,39 @@ VERSION >= v"1.12" && @testset "Const caches whose workspaces stop sharing stora
     @test all(overlapderivs(cm, cm, (2, 1), (2, 1)) .≈ 6)
     @test all(overlapderivs(cv, cv, (1000,), (1000,)) .≈ 6)
     @test all(overlapderivs(cm, cm, (2, 1), (2, 1)) .≈ 6)
+end
+
+@testset "Const caches sharing the storage of a reallocated vector share shadows" begin
+    # Each order makes either cache the first one looked up after `resize!`.
+    for reversed in (false, true)
+        v = zeros(4)
+        cv = DiffCache(v)
+        @test all(overlapderivs(cv, cv, (2,), (2,)) .≈ 6)
+        p = pointer(v)
+        resize!(cv, 1000)
+        @test pointer(v) != p
+        cm = DiffCache(reshape(v, 10, 100))
+        # Entry 12 of `v` is entry (2, 2) of the matrix.
+        derivs = reversed ? overlapderivs(cm, cv, (2, 2), (12,)) : overlapderivs(cv, cm, (12,), (2, 2))
+        @test all(derivs .≈ 6)
+    end
+end
+
+# Writes entry (2, 1) of the parent of a workspace storing its lower triangle
+# and reads it as entry (1, 2) of the workspace.
+function lowertrianglefun(x, cache)
+    W = get_tmp(cache, x)
+    parent(W)[2, 1] = x[1]^2
+    return W[1, 2]
+end
+
+@testset "Shadows of Const caches with $W workspaces keep the stored triangle" for W in (Symmetric, Hermitian)
+    cache = DiffCache(W(zeros(2, 2), :L))
+    d = only(Enzyme.autodiff(Forward, lowertrianglefun, Duplicated([3.0], [1.0]), Const(cache)))
+    @test d ≈ 6
+    bx = [0.0]
+    Enzyme.autodiff(Reverse, lowertrianglefun, Active, Duplicated([3.0], bx), Const(cache))
+    @test bx ≈ [6]
 end
 
 @noinline function differentiated_workspace()
