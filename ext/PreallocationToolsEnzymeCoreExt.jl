@@ -1,6 +1,7 @@
 module PreallocationToolsEnzymeCoreExt
 
-using PreallocationTools: DiffCache, FixedSizeDiffCache, LazyBufferCache, get_tmp
+using PreallocationTools: DiffCache, FixedSizeDiffCache, LazyBufferCache, get_tmp,
+    _same_pattern, _zero_workspace
 using EnzymeCore: EnzymeRules, Annotation, Const, Duplicated, BatchDuplicated,
     MixedDuplicated, BatchMixedDuplicated, Active
 
@@ -55,19 +56,28 @@ shadowkey(b::LazyBufferCache) = b.bufs
 # functions returning immutable structs with mixed pointer/isbits fields on
 # Julia <= 1.11 (sret+returnroots CallingConventionMismatchError); inlined
 # into `constshadow` no such function exists in the module.
+# Enzyme indexes the stored values of a sparse shadow with the positions of the
+# stored entries of the primal, so shadow workspaces must have the stored
+# pattern of the primal ones: `_zero_workspace` keeps it, and `shadowfits`
+# rejects a shadow once the pattern of the primal has changed.
 @inline makeshadow(dc::DiffCache) = DiffCache(
-    zero(dc.du), zero(dc.dual_du), Dict{DataType, Any}(), false
+    _zero_workspace(dc.du), _zero_workspace(dc.dual_du), Dict{DataType, Any}(), false
 )
 @inline makeshadow(dc::FixedSizeDiffCache) = FixedSizeDiffCache(
-    zero(dc.du), zero(dc.dual_du), Dict{DataType, Any}()
+    _zero_workspace(dc.du), _zero_workspace(dc.dual_du), Dict{DataType, Any}()
 )
 zeroinit!(buf) = fill!(buf, zero(eltype(buf)))
 @inline makeshadow(b::LazyBufferCache) = LazyBufferCache(
     b.sizemap; initializer! = zeroinit!
 )
 
-shadowfits(s::DiffCache, dc::DiffCache) = size(s.du) == size(dc.du)
-shadowfits(s::FixedSizeDiffCache, dc::FixedSizeDiffCache) = size(s.du) == size(dc.du)
+function shadowfits(s::DiffCache, dc::DiffCache)
+    return size(s.du) == size(dc.du) && _same_pattern(s.du, dc.du)
+end
+function shadowfits(s::FixedSizeDiffCache, dc::FixedSizeDiffCache)
+    return size(s.du) == size(dc.du) && _same_pattern(s.du, dc.du) &&
+        _same_pattern(s.dual_du, dc.dual_du)
+end
 shadowfits(s::LazyBufferCache, b::LazyBufferCache) = true
 shadowfits(s, dc) = false
 

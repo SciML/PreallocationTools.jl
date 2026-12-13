@@ -361,6 +361,11 @@ buffer returned by `get_tmp` is scratch space that is fully written within the
 function that fetches it before being read, and its contents are not relied
 upon to persist across separate calls into the differentiated code.
 
+For a cache of a `SparseMatrixCSC`, the differentiated code must write only to
+entries that are stored in the workspace, since Enzyme cannot differentiate the
+insertion of new entries into a sparse matrix. Enzyme over ForwardDiff
+currently fails to compile for such caches.
+
 ### Second-order differentiation with Enzyme
 
 The following nested differentiation patterns are supported and tested

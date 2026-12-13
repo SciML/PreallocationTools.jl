@@ -2,19 +2,14 @@ module PreallocationToolsForwardDiffExt
 
 using PreallocationTools
 using ForwardDiff: ForwardDiff
-using ArrayInterface: ArrayInterface
 using PrecompileTools: @setup_workload, @compile_workload
 
 function PreallocationTools.dualarraycreator(
         u::AbstractArray{T}, siz,
         ::Type{Val{chunk_size}}
     ) where {T, chunk_size}
-    return ArrayInterface.restructure(
-        u,
-        zeros(
-            ForwardDiff.Dual{Nothing, T, chunk_size},
-            siz...
-        )
+    return PreallocationTools._zero_dual_workspace(
+        u, ForwardDiff.Dual{Nothing, T, chunk_size}, siz
     )
 end
 
@@ -76,6 +71,9 @@ end
 
 function diffcache_dual_tmp(dc::PreallocationTools.DiffCache, ::Type{T}) where {T <: ForwardDiff.Dual}
     cache_eltype = dual_eltype(eltype(dc.du), T)
+    if PreallocationTools._uses_typed_workspaces(dc.du)
+        return PreallocationTools._typed_tmp(dc, cache_eltype)
+    end
     return if isbitstype(cache_eltype)
         # Branch on a type-level size condition so it constant-folds per
         # specialization (each call site sees exactly one branch — keeping the

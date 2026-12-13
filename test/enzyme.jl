@@ -319,3 +319,72 @@ end
     )
     @test d2 ≈ sum(2 .* u)
 end
+
+using SparseArrays: sparse, nnz, findnz
+
+const EnzymeCoreExt = Base.get_extension(PreallocationTools, :PreallocationToolsEnzymeCoreExt)
+
+function sparse_diagonal_sum(x, cache)
+    tmp = get_tmp(cache, x)
+    tmp[1, 1] = x[1]^2
+    tmp[2, 2] = x[2]^2
+    return sum(tmp)
+end
+
+function sparse_offdiagonal_sum(x, cache)
+    tmp = get_tmp(cache, x)
+    tmp[1, 1] = x[1]^2
+    tmp[2, 2] = x[2]^2
+    tmp[1, 2] = x[1] * x[2]
+    return sum(tmp)
+end
+
+function sparse_tangents(f, x, cache)
+    return [
+        only(autodiff(Forward, f, Duplicated(x, [1.0, 0.0]), Const(cache))),
+        only(autodiff(Forward, f, Duplicated(x, [0.0, 1.0]), Const(cache))),
+    ]
+end
+
+function sparse_gradient(f, x, cache)
+    dx = zero(x)
+    autodiff(Reverse, f, Active, Duplicated(x, dx), Const(cache))
+    return dx
+end
+
+stored_pattern(A) = findnz(A)[1:2]
+
+# Hidden shadows of a `Const` cache in the registry of the Enzyme extension.
+function registered_shadows(cache)
+    entry = EnzymeCoreExt.CONST_CACHE_SHADOWS[objectid(cache.du)]
+    return filter(!isnothing, vcat(entry[2], entry[3]))
+end
+
+# Enzyme writes the tangents of stored entries into the stored values of the
+# shadow at the positions of the stored entries of the primal, so the hidden
+# shadow of a `Const` cache must have the stored pattern of the primal
+# workspace, also after that pattern grew.
+@testset "Const sparse $(nameof(C))" for C in (DiffCache, FixedSizeDiffCache)
+    x = [2.0, 3.0]
+    proto() = sparse([1, 2], [1, 2], [0.0, 0.0], 2, 2)
+
+    cache = C(proto())
+    shadow = EnzymeCoreExt.makeshadow(cache)
+    @test stored_pattern(shadow.du) == stored_pattern(cache.du)
+    @test EnzymeCoreExt.shadowfits(shadow, cache)
+    get_tmp(cache, 1.0)[1, 2] = 1.0
+    @test !EnzymeCoreExt.shadowfits(shadow, cache)
+
+    for derivative in (sparse_tangents, sparse_gradient)
+        cache = C(proto())
+        @test derivative(sparse_diagonal_sum, x, cache) ≈ [4.0, 6.0]
+        @test derivative(sparse_diagonal_sum, x, cache) ≈ [4.0, 6.0]
+
+        get_tmp(cache, 1.0)[1, 2] = 1.0
+        @test nnz(cache.du) == 3
+        @test derivative(sparse_offdiagonal_sum, x, cache) ≈ [7.0, 8.0]
+        shadows = registered_shadows(cache)
+        @test !isempty(shadows)
+        @test all(s -> stored_pattern(s.du) == stored_pattern(cache.du), shadows)
+    end
+end
