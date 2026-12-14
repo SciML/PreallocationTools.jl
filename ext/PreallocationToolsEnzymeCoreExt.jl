@@ -122,6 +122,10 @@ runtimeinactive(dc::BatchDuplicated) = dc.dval[1] === dc.val
 runtimeinactive(dc::MixedDuplicated) = dc.dval[] === dc.val
 runtimeinactive(dc::BatchMixedDuplicated) = dc.dval[1][] === dc.val
 
+ruleinput(::Annotation, u::Annotation) = u.val
+# Loading a Float64 annotation in a nested rule can split the value into two words on x86.
+ruleinput(::Annotation{<:Union{DiffCache, FixedSizeDiffCache}}, ::Annotation{Float64}) = Float64
+
 primaltmp(cache, u) = get_tmp(cache, u)
 primaltmp(b::LazyBufferCache, u, s) = get_tmp(b, u, s)
 
@@ -159,7 +163,7 @@ function EnzymeRules.forward(
         ::Const{typeof(get_tmp)}, ::Type{<:Annotation},
         dc::Annotation{<:SupportedCache}, u::Annotation
     )
-    return fwdrule(config, dc, u.val)
+    return fwdrule(config, dc, ruleinput(dc, u))
 end
 
 function EnzymeRules.forward(
@@ -201,7 +205,7 @@ function EnzymeRules.augmented_primal(
         ::Const{typeof(get_tmp)}, ::Type{<:Annotation},
         dc::Annotation{<:SupportedCache}, u::Annotation
     )
-    return augrule(config, dc, u.val)
+    return augrule(config, dc, ruleinput(dc, u))
 end
 
 function EnzymeRules.augmented_primal(
