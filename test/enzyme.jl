@@ -154,12 +154,24 @@ end
     @test d2_enz ≈ d2_fd
 end
 
-# On Julia 1.12+ Enzyme cannot compile nested differentiation through these
-# custom rules: EnzymeAD/Enzyme.jl#3315 (AssertionError: roots_activep
-# (DFT_CONSTANT) != activep (DFT_DUP_ARG) in enzyme_custom_setup_args). Not a
-# silent-failure gate — the compilation itself errors; remove once fixed
-# upstream.
-VERSION < v"1.12" && @testset "Second order: Enzyme over Enzyme" begin
+@testset "Second order: Enzyme with a scalar cache selector" begin
+    function scalar_loss(x, cache)
+        buffer = get_tmp(cache, x)
+        buffer[1] = x^2
+        return buffer[1]^2
+    end
+    dloss(x, cache) = only(Enzyme.autodiff(Forward, scalar_loss, Duplicated(x, 1.0), Const(cache)))
+    x = -0.75
+    for cache in (DiffCache(zeros(1)), FixedSizeDiffCache(zeros(1), 1))
+        @test only(
+            Enzyme.autodiff(
+                set_runtime_activity(Forward), Const(dloss), Duplicated(x, 1.0), Const(cache)
+            )
+        ) == 12x^2
+    end
+end
+
+@testset "Second order: Enzyme over Enzyme" begin
     stod = DiffCache(similar(randmat))
     loss(τ, cache) = sum(abs2, claytonsample!(cache, τ, 0.0))
     d2_fd = ForwardDiff.derivative(
