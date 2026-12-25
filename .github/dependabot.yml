@@ -10,6 +10,7 @@ updates:
       - "/"
       - "/docs"
       - "/test/GPU"
+      - "/test/qa"
     schedule:
       interval: "daily"
     groups:
