@@ -86,6 +86,8 @@ alloc_get_tmp(cache, x) = @allocated get_tmp(cache, x)
         # Warm up (first call allocates the buffer, subsequent calls should not)
         get_tmp(lbc, u_vec)
         get_tmp(lbc, u_mat)
+        lbc[u_vec]
+        lbc[u_mat]
 
         # Test zero allocations on subsequent calls
         @test (@allocated get_tmp(lbc, u_vec)) == 0
