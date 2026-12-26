@@ -50,6 +50,15 @@ end
     @test get_tmp(marker, :unused) === marker
 end
 
+@testset "Restructure a wrapper of a vector view" begin
+    normal_cache = reshape(view(zeros(6), 1:4), 2, 2)
+    duals = collect(1.0:4.0)
+    restructured = PreallocationTools._restructure(normal_cache, duals)
+    @test restructured == [1.0 3.0; 2.0 4.0]
+    duals[1] = 5.0
+    @test restructured[1, 1] == 5.0
+end
+
 @testset "Independent AD extension contract" begin
     prototype = MockADExtension.MockVector([1.0, 2.0, 3.0])
     fixed = FixedSizeDiffCache(prototype, 3)
