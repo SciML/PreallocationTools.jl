@@ -204,8 +204,6 @@ PreallocationTools.chunksize(::Type{MyAD.Dual{T, N}}) where {T, N} = N
 chunksize(::Type{T}) where {T} = 0
 @public chunksize
 
-# ForwardDiff-specific methods moved to extension
-
 function get_tmp(dc::FixedSizeDiffCache, u::Union{Number, AbstractArray})
     return get_tmp(dc, eltype(u))
 end
@@ -339,13 +337,6 @@ function dualcache(args...; warn_on_resize::Bool = true, kwargs...)
     Base.depwarn("`dualcache` is deprecated, use `DiffCache` instead.", :dualcache)
     return DiffCache(args...; warn_on_resize, kwargs...)
 end
-
-"""
-    get_tmp(dc::DiffCache, u)
-
-Returns the `Dual` or normal cache array stored in `dc` based on the type of `u`.
-"""
-# ForwardDiff-specific methods moved to extension
 
 # The compiler resolves this to a constant, and `:removable` lets it delete the
 # runtime allocation (same pattern as `_preserved_similar_type` for `LazyBufferCache`).
@@ -920,9 +911,6 @@ end
 
 export GeneralLazyBufferCache, FixedSizeDiffCache, DiffCache, LazyBufferCache, dualcache
 export get_tmp
-
-# Export internal functions for extension use (but not public API)
-# These are needed by the ForwardDiff extension
 
 @setup_workload begin
     @compile_workload begin
