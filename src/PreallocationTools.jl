@@ -381,7 +381,10 @@ end
 _workspace_prototype(du) = _unreshaped(reshape(du, length(du)))
 
 _unreshaped(a) = a
-_unreshaped(a::Base.ReshapedArray) = parent(a)
+# `ReshapedArray` is not public in Base, so its type is taken from a reshape
+# result (reshaping a view always produces one) instead of naming it.
+const _ReshapedArray = typeof(reshape(view(zeros(1), 1:1), 1, 1)).name.wrapper
+_unreshaped(a::_ReshapedArray) = parent(a)
 
 # The workspace `buf` of `proto` with the axes of `du`. Reshaping `du` to a
 # vector returns or wraps `du` itself unless `du` is a reshape or a wrapper that
