@@ -41,6 +41,15 @@ function dual_eltype(::Type{CacheT}, ::Type{DualT}) where {
     return dual_cache_t === CacheT ? DualT : dual_cache_t
 end
 
+function dual_eltype(::Type{Complex{R}}, ::Type{DualT}) where {
+        R <: Real, Tag, V, N, DualT <: ForwardDiff.Dual{Tag, V, N},
+    }
+    R === DualT && return Complex{R}
+    R === V && return Complex{DualT}
+    R <: ForwardDiff.Dual && return DualT
+    return promote_type(R, V) === V ? Complex{DualT} : DualT
+end
+
 function _type_contains(T, X)
     T === X && return true
     T isa DataType || return false

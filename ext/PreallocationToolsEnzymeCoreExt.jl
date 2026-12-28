@@ -1,6 +1,7 @@
 module PreallocationToolsEnzymeCoreExt
 
-using PreallocationTools: PreallocationTools, DiffCache, FixedSizeDiffCache, LazyBufferCache, get_tmp
+using PreallocationTools: PreallocationTools, DiffCache, FixedSizeDiffCache, LazyBufferCache, get_tmp,
+    _promotes_to_primal, _typed_tmp
 using PreallocationTools: Adapt
 using EnzymeCore: EnzymeRules, Annotation, Const, Duplicated, BatchDuplicated,
     MixedDuplicated, BatchMixedDuplicated, Active
@@ -29,7 +30,12 @@ using EnzymeCore: EnzymeRules, Annotation, Const, Duplicated, BatchDuplicated,
 #     separately allocated dual or typed workspaces must not share the shadows
 #     of those workspaces.
 
-const SupportedCache = Union{DiffCache, FixedSizeDiffCache, LazyBufferCache}
+const ScalarCache = Union{DiffCache, FixedSizeDiffCache}
+const ScalarCacheRef = Ref{<:ScalarCache}
+const SupportedCache = Union{ScalarCache, LazyBufferCache}
+
+cachevalue(cache) = cache
+cachevalue(cache::ScalarCacheRef) = cache[]
 
 # Shadow roots of `root`, one per batch lane, shared by all caches whose `du`
 # wraps an array sharing the storage of `root` (see `familyroot` and
@@ -160,6 +166,10 @@ end
     b.sizemap; initializer! = zeroinit!
 )
 
+# The weak reference tracks cache identity without carrying a derivative.
+shadowref(key) = WeakRef(key)
+EnzymeRules.inactive(::typeof(shadowref), ::Any) = true
+
 function purgedeadshadows!()
     return filter!(CONST_CACHE_SHADOWS) do (_, family)
         family.key.value !== nothing
@@ -192,7 +202,7 @@ function constshadow(cache::SupportedCache, i::Int, rev::Bool)
         family = get(CONST_CACHE_SHADOWS, id, nothing)
         if family === nothing || family.key.value !== key
             purgedeadshadows!()
-            family = FamilyShadows(WeakRef(key), Any[], Any[], nothing)
+            family = FamilyShadows(shadowref(key), Any[], Any[], nothing)
             finalizer(_ -> releasefamily!(family), key)
             CONST_CACHE_SHADOWS[id] = family
         end
@@ -313,11 +323,11 @@ function familyprimal!(family::FamilyShadows, root)
     return primal
 end
 
-shadowcache(dc::Const, i::Int, rev::Bool) = constshadow(dc.val, i, rev)
-shadowcache(dc::Duplicated, i::Int, rev::Bool) = dc.dval
-shadowcache(dc::BatchDuplicated, i::Int, rev::Bool) = dc.dval[i]
-shadowcache(dc::MixedDuplicated, i::Int, rev::Bool) = dc.dval[]
-shadowcache(dc::BatchMixedDuplicated, i::Int, rev::Bool) = dc.dval[i][]
+shadowcache(dc::Const, i::Int, rev::Bool) = constshadow(cachevalue(dc.val), i, rev)
+shadowcache(dc::Duplicated, i::Int, rev::Bool) = cachevalue(dc.dval)
+shadowcache(dc::BatchDuplicated, i::Int, rev::Bool) = cachevalue(dc.dval[i])
+shadowcache(dc::MixedDuplicated, i::Int, rev::Bool) = cachevalue(dc.dval[])
+shadowcache(dc::BatchMixedDuplicated, i::Int, rev::Bool) = cachevalue(dc.dval[i][])
 
 # True when the rule supplies the shadow buffer from the persistent registry
 # (rather than from user-managed shadow memory).
@@ -332,10 +342,22 @@ runtimeinactive(dc::BatchDuplicated) = dc.dval[1] === dc.val
 runtimeinactive(dc::MixedDuplicated) = dc.dval[] === dc.val
 runtimeinactive(dc::BatchMixedDuplicated) = dc.dval[1][] === dc.val
 
+ruleinput(::Annotation, u::Annotation) = u.val
+# Loading a Float64 annotation in a nested rule can split the value into two words on x86.
+ruleinput(::Annotation{<:ScalarCache}, ::Annotation{Float64}) = Float64
+
+# A Ref keeps the cache and its roots in one argument for nested custom rules.
+function scalartmp(cache_ref::ScalarCacheRef)
+    cache = cache_ref[]
+    return _promotes_to_primal(eltype(cache.du), Float64) ? cache.du : _typed_tmp(cache, Float64)
+end
+
 primaltmp(cache, u) = get_tmp(cache, u)
+primaltmp(cache::ScalarCache, ::Type{Float64}) = scalartmp(Ref(cache))
 primaltmp(b::LazyBufferCache, u, s) = get_tmp(b, u, s)
 
 shadowtmp(scache, u) = get_tmp(scache, u)
+shadowtmp(scache::ScalarCache, ::Type{Float64}) = scalartmp(Ref(scache))
 function shadowtmp(scache::LazyBufferCache, u, s = scache.sizemap(size(u)))
     fresh = !haskey(scache.bufs, (typeof(u), s))
     buf = get_tmp(scache, u, s)
@@ -367,7 +389,7 @@ function matchshadow!(sdu, du)
 end
 
 function fwdrule(config, dc, args...)
-    du = primaltmp(dc.val, args...)
+    du = primaltmp(cachevalue(dc.val), args...)
     if !EnzymeRules.needs_shadow(config)
         return EnzymeRules.needs_primal(config) ? du : nothing
     end
@@ -387,11 +409,18 @@ function fwdrule(config, dc, args...)
 end
 
 function EnzymeRules.forward(
+        config::EnzymeRules.FwdConfig, ::Const{typeof(scalartmp)},
+        ::Type{<:Annotation}, dc::Annotation{<:ScalarCacheRef}
+    )
+    return fwdrule(config, dc, Float64)
+end
+
+function EnzymeRules.forward(
         config::EnzymeRules.FwdConfig,
         ::Const{typeof(get_tmp)}, ::Type{<:Annotation},
         dc::Annotation{<:SupportedCache}, u::Annotation
     )
-    return fwdrule(config, dc, u.val)
+    return fwdrule(config, dc, ruleinput(dc, u))
 end
 
 function EnzymeRules.forward(
@@ -403,7 +432,7 @@ function EnzymeRules.forward(
 end
 
 function augrule(config, dc, args...)
-    du = primaltmp(dc.val, args...)
+    du = primaltmp(cachevalue(dc.val), args...)
     shadow = if EnzymeRules.needs_shadow(config)
         W = EnzymeRules.width(config)
         shadows = if EnzymeRules.runtime_activity(config) && runtimeinactive(dc)
@@ -429,11 +458,18 @@ function augrule(config, dc, args...)
 end
 
 function EnzymeRules.augmented_primal(
+        config::EnzymeRules.RevConfig, ::Const{typeof(scalartmp)},
+        ::Type{<:Annotation}, dc::Annotation{<:ScalarCacheRef}
+    )
+    return augrule(config, dc, Float64)
+end
+
+function EnzymeRules.augmented_primal(
         config::EnzymeRules.RevConfig,
         ::Const{typeof(get_tmp)}, ::Type{<:Annotation},
         dc::Annotation{<:SupportedCache}, u::Annotation
     )
-    return augrule(config, dc, u.val)
+    return augrule(config, dc, ruleinput(dc, u))
 end
 
 function EnzymeRules.augmented_primal(
@@ -451,6 +487,12 @@ function zeroadjoint(config, u::Active)
     W = EnzymeRules.width(config)
     dz = zero(u.val)
     return W == 1 ? dz : ntuple(Returns(dz), Val(W))
+end
+
+function EnzymeRules.reverse(
+        ::EnzymeRules.RevConfig, ::Const{typeof(scalartmp)}, dret, tape, dc::Annotation{<:ScalarCacheRef}
+    )
+    return (nothing,)
 end
 
 function EnzymeRules.reverse(

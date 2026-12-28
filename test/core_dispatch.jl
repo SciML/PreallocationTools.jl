@@ -33,6 +33,13 @@ end
 
 Base.zero(::Type{IsbitsPair{T}}) where {T} = IsbitsPair(zero(T), zero(T))
 
+struct PromotingReal <: Real
+    value::Float64
+end
+
+Base.zero(::Type{PromotingReal}) = PromotingReal(0.0)
+Base.promote_rule(::Type{PromotingReal}, ::Type{Float64}) = Float64
+
 struct NonBitsReal <: Real
     value::BigInt
 end
@@ -276,6 +283,36 @@ dl = zeros(ForwardDiff.Dual{Nothing, Float64, 3}, 3)
     complex32_cache = DiffCache(zeros(ComplexF32, 3), 5)
     complex32_tmp = get_tmp(complex32_cache, DualT)
     @test eltype(complex32_tmp) == Complex{DualT}
+end
+
+@testset "Complex DiffCache dual lookup inference and allocations" begin
+    for (R, dims) in ((Float64, (10,)), (Float64, (4, 4)), (Float64, (0,)), (Float32, (10,)))
+        cache = DiffCache(zeros(Complex{R}, dims), 1)
+        duals = ForwardDiff.Dual.(zeros(dims), 1.0)
+        tmp = @inferred get_tmp(cache, duals)
+        @test size(tmp) == dims
+        @test eltype(tmp) === Complex{eltype(duals)}
+        if VERSION >= v"1.12"
+            allocated_get_tmp(cache, duals)
+            @test allocated_get_tmp(cache, duals) == 0
+        end
+    end
+
+    cache = DiffCache(zeros(ComplexF64, 1), 1)
+    derivative = ForwardDiff.derivative(2.0) do x
+        tmp = get_tmp(cache, x)
+        tmp[1] = complex(x^2, 3x)
+        return real(tmp[1]) + imag(tmp[1])
+    end
+    @test derivative == 7.0
+end
+
+@testset "DiffCache dual lookup uses downstream promotion rules" begin
+    duals = ForwardDiff.Dual.(zeros(3), 1.0)
+    for Wrapper in (IsbitsPair, Complex)
+        cache = DiffCache(zeros(Wrapper{PromotingReal}, 3), 1)
+        @test eltype(get_tmp(cache, duals)) === Wrapper{eltype(duals)}
+    end
 end
 
 @testset "DiffCache with Dual base eltype does not nest tags" begin
