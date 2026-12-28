@@ -170,6 +170,7 @@ end
 shadowref(key) = WeakRef(key)
 EnzymeRules.inactive(::typeof(shadowref), ::Any) = true
 
+
 function purgedeadshadows!()
     return filter!(CONST_CACHE_SHADOWS) do (_, family)
         family.key.value !== nothing
@@ -322,6 +323,19 @@ function familyprimal!(family::FamilyShadows, root)
     end
     return primal
 end
+
+# The shadow registry lookups below manipulate only cache identity and the
+# stored patterns of primal roots; they carry no derivative themselves.
+# Marking them inactive keeps Enzyme's type analysis, which cannot handle
+# the Union-typed registry entries, out of nested rule bodies on Julia
+# versions where the outer pass would otherwise compile through them.
+EnzymeRules.inactive(::typeof(findprimal), ::Any) = true
+EnzymeRules.inactive(::typeof(findprimal), ::Any, ::Any) = true
+EnzymeRules.inactive(::typeof(storagekeys), ::Any) = true
+EnzymeRules.inactive(::typeof(sharesstorage), ::Any, ::Any) = true
+EnzymeRules.inactive(::typeof(registerprimal!), ::Any) = true
+EnzymeRules.inactive(::typeof(purgedeadprimals!)) = true
+EnzymeRules.inactive(::typeof(familyprimal!), ::Any, ::Any) = true
 
 shadowcache(dc::Const, i::Int, rev::Bool) = constshadow(cachevalue(dc.val), i, rev)
 shadowcache(dc::Duplicated, i::Int, rev::Bool) = cachevalue(dc.dval)
