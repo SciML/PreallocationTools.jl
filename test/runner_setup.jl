@@ -1,4 +1,5 @@
 using Test
+import TOML
 
 # Runs the real `runtests.jl` inside a throwaway package, so that dependency
 # selection and group dispatch are observed from fresh processes.
@@ -89,7 +90,7 @@ function run_probe(root, group, stack)
     return run_isolated(env, `$runtests`, "GROUP" => group)
 end
 
-mktempdir() do root
+VERSION < v"1.11" && mktempdir() do root
     @testset "Core keeps a minimum Enzyme stack" begin
         ok, output = run_probe(root, "Core", MINIMUM_STACK)
         @test ok
@@ -101,5 +102,40 @@ mktempdir() do root
         ok, output = run_probe(root, "QA", [])
         @test ok
         @test occursin("QA_BODY Enzyme located: false", output)
+    end
+end
+
+@testset "Core resolves Enzyme with LLVM 9" begin
+    root = dirname(@__DIR__)
+    project = TOML.parsefile(joinpath(root, "Project.toml"))
+    mktempdir() do env
+        write(
+            joinpath(env, "Project.toml"),
+            """
+            [deps]
+            Enzyme = "$(project["extras"]["Enzyme"])"
+            ForwardDiff = "$(project["extras"]["ForwardDiff"])"
+            GPUCompiler = "61eb1bfa-7361-4325-ad38-22787b887f55"
+            LLVM = "929cbde3-209d-540e-8aea-75f648917ca0"
+
+            [compat]
+            Enzyme = "$(project["compat"]["Enzyme"])"
+            ForwardDiff = "$(project["compat"]["ForwardDiff"])"
+            GPUCompiler = "=2.10.1"
+            LLVM = "9"
+            """
+        )
+        probe = """
+        using Pkg, Test
+        Pkg.develop(path = ARGS[1])
+        using Enzyme, ForwardDiff, PreallocationTools
+        @testset "Resolved Enzyme stack" begin
+            @test pkgversion(Enzyme) == v"0.13.218"
+            include(ARGS[2])
+        end
+        """
+        scalar_test = joinpath(@__DIR__, "enzyme_scalar_cache.jl")
+        ok, _ = run_isolated(env, `-e $probe $root $scalar_test`)
+        @test ok
     end
 end
