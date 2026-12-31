@@ -19,6 +19,11 @@ Use `get_tmp(cache, u)` to retrieve the cache matching the element type of `u`.
 `FixedSizeDiffCache` is most useful when the dual chunk size is known in
 advance and the cache size does not need to grow during differentiation.
 
+For a `SparseMatrixCSC` prototype `u`, `dual_du` is a `SparseMatrixCSC` with the
+stored pattern of `u`. Workspaces for element types that can reuse neither `du`
+nor `dual_du` are `SparseMatrixCSC`s with the stored pattern that `du` has when
+they are fetched.
+
 For vector-backed caches, `resize!(cache, n)` resizes the primal, dual, and
 nested-dual scratch storage and returns `cache`. Resizing a cache with a
 non-vector primal workspace throws `ArgumentError`; an extension-provided dual
@@ -246,6 +251,17 @@ algorithms are expected to resize the cache.
 `DiffCache` also supports sparsity detection via
 [SparseConnectivityTracer.jl](https://github.com/adrhill/SparseConnectivityTracer.jl/).
 
+For a `SparseMatrixCSC` prototype `u`, `dual_du` is empty. Instead, the dual
+workspace and every other workspace for a non-primal element type is a
+`SparseMatrixCSC` with the stored pattern of `du`, allocated on first use and
+reused by later lookups. Whenever the stored pattern of a workspace differs from
+that of `du`, for example because an entry was stored in `du` or in the
+workspace, `get_tmp` replaces the workspace with a new one that has the pattern
+of `du`. To avoid these allocations, store every entry that is written in the
+prototype. Views, transposes, and reshapes of sparse matrices are handled like
+other arrays: their caches allocate dual storage for every entry, and their
+dual lookups may return newly allocated arrays.
+
 For vector-backed caches, `resize!(cache, n)` resizes the primal and
 nested-dual scratch storage while preserving the current dual-storage capacity
 per primal element, then returns `cache`. Resizing a cache with a non-vector
@@ -289,14 +305,32 @@ struct DiffCache{T <: AbstractArray, S <: AbstractArray}
 end
 
 function DiffCache(u::AbstractArray{T}, siz, chunk_sizes; warn_on_resize::Bool = true) where {T}
-    x = adapt(
-        _parameterless_type(u),
-        _zeroed_or_uninitialized(T, prod(chunk_sizes .+ 1) * prod(siz))
-    )
+    n = _uses_typed_workspaces(u) ? 0 : prod(chunk_sizes .+ 1) * prod(siz)
+    x = adapt(_parameterless_type(u), _zeroed_or_uninitialized(T, n))
     return DiffCache(u, x, Dict{DataType, Any}(), warn_on_resize)
 end
 
 _parameterless_type(x) = typeof(x).name.wrapper
+
+# Whether a `DiffCache` with primal workspace `du` keeps its dual workspaces in
+# `typed_du` instead of reinterpreting the flat `dual_du`. The SparseArrays
+# extension returns `true` for `SparseMatrixCSC`, whose dual workspaces are
+# sparse matrices with the stored pattern of `du`.
+_uses_typed_workspaces(du) = false
+
+# Whether two workspaces have the same stored pattern. The SparseArrays
+# extension compares the stored entries of two `SparseMatrixCSC`s; all other
+# arrays have no stored pattern beyond their size.
+_same_pattern(a, b) = true
+
+# A workspace with the size and stored pattern of `x` whose entries are zero.
+# The SparseArrays extension keeps the stored pattern of `SparseMatrixCSC`,
+# which `zero` drops.
+_zero_workspace(x) = zero(x)
+
+# Zero-initialized dual workspace of size `siz` with element type `T` and the
+# array representation of `u`, as returned by `dualarraycreator`.
+_zero_dual_workspace(u, ::Type{T}, siz) where {T} = ArrayInterface.restructure(u, zeros(T, siz...))
 
 function _zeroed_or_uninitialized(::Type{T}, dims...) where {T}
     return hasmethod(zero, Tuple{Type{T}}) ? zeros(T, dims...) : Array{T}(undef, dims...)
@@ -403,10 +437,21 @@ backing `DiffCache` with `resize!`, then call `reshape` again with the updated
 dimensions. The returned cache shares the normal cache storage with `dc`; the
 raw dual cache storage remains vector-backed so `get_tmp` can reinterpret it for
 the requested automatic differentiation element type.
+
+For a `DiffCache` of a `SparseMatrixCSC`, the normal cache of the returned cache
+is a reshaped sparse matrix, which is handled like other arrays. It has its own
+dual storage for every entry, allocated on first use without a resize warning,
+and does not share workspaces for other element types with `dc`.
 """
 function Base.reshape(dc::DiffCache, dims::Tuple{Vararg{Integer}})
     shape = map(Int, dims)
-    return DiffCache(_resizeable_reshape(dc.du, shape), dc.dual_du, dc.typed_du, dc.warn_on_resize)
+    du = _resizeable_reshape(dc.du, shape)
+    if _uses_typed_workspaces(dc.du)
+        # The sparse workspaces in `typed_du` have the shape of `dc.du`. The
+        # reshape needs dense dual storage, which must not grow `dc.dual_du`.
+        return DiffCache(du, similar(dc.dual_du, 0), Dict{DataType, Any}(), false)
+    end
+    return DiffCache(du, dc.dual_du, dc.typed_du, dc.warn_on_resize)
 end
 
 Base.reshape(dc::DiffCache, dims::Integer...) = reshape(dc, dims)
@@ -544,7 +589,8 @@ directly, because this helper applies the cache's warning policy.
 
 # Returns
 
-Return the resized `dc.dual_du` workspace. The returned storage remains owned
+Return the resized `dc.dual_du` workspace. Entries added by the resize are zero
+if `zero` is defined for the element type. The returned storage remains owned
 by `dc`; callers must use [`_restructure`](@ref) before exposing it with the
 primal cache's representation.
 
@@ -567,7 +613,13 @@ function enlargediffcache!(dc, nelem) #warning comes only once per DiffCache.
         on the first call to `get_tmp`. If few calls to `get_tmp` occur and optimal performance is essential,
         consider changing 'N'/chunk size of this DiffCache to $chunksize." maxlog = 1
     end
-    return resize!(dc.dual_du, nelem)
+    n = length(dc.dual_du)
+    resize!(dc.dual_du, nelem)
+    T = eltype(dc.dual_du)
+    if nelem > n && hasmethod(zero, Tuple{Type{T}})
+        fill!(view(dc.dual_du, (n + 1):nelem), zero(T))
+    end
+    return dc.dual_du
 end
 @public enlargediffcache!
 
@@ -804,11 +856,16 @@ end
 
 # zero dispatches for PreallocationTools types
 function Base.zero(dc::DiffCache)
-    return DiffCache(zero(dc.du), zero(dc.dual_du), Dict{DataType, Any}(), dc.warn_on_resize)
+    return DiffCache(
+        _zero_workspace(dc.du), _zero_workspace(dc.dual_du), Dict{DataType, Any}(),
+        dc.warn_on_resize
+    )
 end
 
 function Base.zero(dc::FixedSizeDiffCache)
-    return FixedSizeDiffCache(zero(dc.du), zero(dc.dual_du), Dict{DataType, Any}())
+    return FixedSizeDiffCache(
+        _zero_workspace(dc.du), _zero_workspace(dc.dual_du), Dict{DataType, Any}()
+    )
 end
 
 function Base.zero(lbc::LazyBufferCache)
